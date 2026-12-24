@@ -34,14 +34,16 @@ mkdir -p "$WORK/classes"
 # ijkplayer 的 classes.jar 先解出来
 mkdir -p "$WORK/ijkjar"
 (cd "$WORK/ijkjar" && unzip -o -q "$DEPS/ijkplayer-java-0.0.16.aar" classes.jar)
-CP="$AJ:$DEPS/core-3.5.3.jar:$DEPS/gson-2.13.2.jar:$DEPS/jlayer-1.0.1.4.jar:$WORK/ijkjar/classes.jar"
+CP="$AJ:$DEPS/core-3.5.3.jar:$DEPS/gson-2.13.2.jar:$DEPS/jlayer-1.0.1.4.jar:$WORK/ijkjar/classes.jar:$DEPS/exo2-bundle-2.19.1.jar"
 javac -encoding UTF-8 -source 17 -target 17 -nowarn -cp "$CP" -d "$WORK/classes" @"$WORK/sources.txt"
 (cd "$WORK/classes" && jar cf "$WORK/classes.jar" .)
 
 echo "[3/7] d8 转 dex"
+EXO_JAR=""
+if [ -f "$DEPS/exo2-bundle-2.19.1.jar" ]; then EXO_JAR="$DEPS/exo2-bundle-2.19.1.jar"; fi
 d8 --release --min-api 26 --lib "$AJ" --output "$WORK" \
   "$WORK/classes.jar" "$DEPS/core-3.5.3.jar" "$DEPS/gson-2.13.2.jar" \
-  "$DEPS/jlayer-1.0.1.4.jar" "$WORK/ijkjar/classes.jar"
+  "$DEPS/jlayer-1.0.1.4.jar" "$WORK/ijkjar/classes.jar" $EXO_JAR
 
 echo "[4/7] 解出原生 so"
 mkdir -p "$WORK/so"

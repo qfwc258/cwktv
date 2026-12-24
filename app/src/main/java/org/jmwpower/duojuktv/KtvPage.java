@@ -122,6 +122,10 @@ final class KtvPage implements ModulePage {
     private Runnable ticker;
     private boolean fullscreen;
     private Overlay overlay;
+    private View overlayReturnFocus;
+    private View overlayLastFocus;
+    private boolean exoFallbackTried;
+    private boolean systemFallbackTried;
 
     private int view = 0;
     private String query = "";
@@ -281,7 +285,9 @@ final class KtvPage implements ModulePage {
                     noteUserActivity();
                     if (handleRemoteKey(event)) return true;
                 }
-                return super.dispatchKeyEvent(event);
+                boolean handled = super.dispatchKeyEvent(event);
+                if (overlay != null) guardOverlayFocus(event);
+                return handled;
             }
         };
         GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
@@ -2252,6 +2258,12 @@ final class KtvPage implements ModulePage {
     }
 
     private void restoreFocus(Object tag, boolean keepFocus) {
+        // 弹窗开着的时候列表重绘：别把焦点抢回背景页，保证弹窗里的控件一直能操作
+        if (overlay != null) {
+            View cf = root == null ? null : root.findFocus();
+            if (cf == null || cf == overlay.view || !isAncestorOf(overlay.view, cf)) focusOverlayInside(false);
+            return;
+        }
         if (keepFocus) return;
         if (tag != null) {
             View v = findByTag(view == 0 ? homeLayout : shellLayout, tag);
@@ -3281,11 +3293,97 @@ final class KtvPage implements ModulePage {
         return n >= 1048576 ? (n / 1048576) + "MB" : Math.max(1, n / 1024) + "KB";
     }
 
+    /** 手机（非 TV）用真实 dp，TV 沿用按 uiScale 等比放大。 */
+    private int fpix(int dpVal) {
+        return isTvLike() ? dp(dpVal) : (int) (dpVal * ctx.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /** 弹窗专用字号：手机上按标准 sp，TV 延续 uiScale 放大（tv() 内部会再乘 uiScale，这里先折算掉）。 */
+    private TextView otv(String s, float spSize, int color, boolean bold) {
+        float k = isTvLike() ? uiScale : 1f;
+        int sz = Math.max(1, Math.round(spSize * k / Math.max(0.1f, uiScale)));
+        return tv(s, sz, color, bold);
+    }
+
+    /** 弹窗里所有可聚焦控件（不含遮罩本身）。 */
+    private List<View> overlayFocusables() {
+        List<View> out = new ArrayList<>();
+        if (overlay == null) return out;
+        View rv = overlay.view;
+        if (rv instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) rv;
+            for (int i = 0; i < g.getChildCount(); i++) collectOverlayFocusable(g.getChildAt(i), out);
+        }
+        return out;
+    }
+
+    private void collectOverlayFocusable(View v, List<View> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v.isFocusable() && v.isEnabled()) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectOverlayFocusable(g.getChildAt(i), out);
+        }
+    }
+
+    private boolean focusOverlayView(View v) {
+        if (v == null) return false;
+        try {
+            // 有些电视盒子/手机处在 touch mode：普通 focusable 拿不到焦点，这里放开触摸模式聚焦
+            if (!v.isFocusableInTouchMode()) v.setFocusableInTouchMode(true);
+        } catch (Throwable ignored) {}
+        boolean ok = false;
+        try { ok = v.requestFocus(); } catch (Throwable ignored) {}
+        if (!ok) {
+            try { ok = v.requestFocusFromTouch(); } catch (Throwable ignored) {}
+        }
+        if (ok) overlayLastFocus = v;
+        return ok;
+    }
+
+    /** 弹窗焦点丢了或被背景抢走：拉回最近聚焦的控件，没记录就按方向取第一/最后一个。 */
+    private boolean focusOverlayInside(boolean fromEnd) {
+        if (overlay == null) return false;
+        if (overlayLastFocus != null && overlayLastFocus.isShown() && overlayLastFocus.isFocusable()
+                && isAncestorOf(overlay.view, overlayLastFocus)) {
+            if (focusOverlayView(overlayLastFocus)) return true;
+        }
+        List<View> fs = overlayFocusables();
+        if (fs.isEmpty()) return false;
+        View t = fromEnd ? fs.get(fs.size() - 1) : fs.get(0);
+        return focusOverlayView(t);
+    }
+
+    private void guardOverlayFocus(KeyEvent event) {
+        if (overlay == null || root == null) return;
+        View f = root.findFocus();
+        if (f != null && f != overlay.view && isAncestorOf(overlay.view, f)) {
+            overlayLastFocus = f;
+            return;
+        }
+        if (event == null || event.getAction() != KeyEvent.ACTION_DOWN) return;
+        int k = event.getKeyCode();
+        boolean dir = k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN
+            || k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT;
+        if (!dir) return;
+        focusOverlayInside(k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_LEFT);
+    }
+
     private void showOverlay(View content, float widthFrac, float heightFrac) {
+        View prevFocus;
+        if (overlay != null) {
+            // 同一弹窗内部刷新（换一批、调音面板重绘）：仍还回最初那个控件
+            prevFocus = overlayReturnFocus;
+        } else {
+            prevFocus = root == null ? null : root.findFocus();
+        }
         closeOverlay();
+        overlayReturnFocus = prevFocus;
         FrameLayout dim = new FrameLayout(ctx);
         dim.setBackgroundColor(0xCC0D0A1A);
         dim.setFocusable(true);
+        // 遮罩自己只在没有可聚焦子控件时才接焦点，别抢弹窗按钮的焦点
+        dim.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         int rw = root.getWidth() > 0 ? root.getWidth() : ctx.getResources().getDisplayMetrics().widthPixels;
         int rh = root.getHeight() > 0 ? root.getHeight() : ctx.getResources().getDisplayMetrics().heightPixels;
@@ -3297,8 +3395,15 @@ final class KtvPage implements ModulePage {
         root.addView(dim, new FrameLayout.LayoutParams(-1, -1));
         dim.bringToFront();
         overlay = new Overlay(dim);
-        View f = firstFocusable(content);
-        if (f != null) f.requestFocus();
+        overlayLastFocus = null;
+        List<View> fs = overlayFocusables();
+        if (!fs.isEmpty()) focusOverlayView(fs.get(0));
+        // 布局完成后再补一次：刚 addView 时子控件可能还没完成测量，TV 上请求焦点会落空
+        dim.post(() -> {
+            if (overlay == null || overlay.view != dim) return;
+            View cur = root == null ? null : root.findFocus();
+            if (cur == null || cur == dim || !isAncestorOf(dim, cur)) focusOverlayInside(false);
+        });
     }
 
     private void showOverlay(View content) {
@@ -3306,10 +3411,26 @@ final class KtvPage implements ModulePage {
     }
 
     private void closeOverlay() {
+        boolean had = overlay != null;
         if (overlay != null && overlay.view.getParent() != null) ((ViewGroup) overlay.view.getParent()).removeView(overlay.view);
         overlay = null;
+        overlayLastFocus = null;
         tuneMuteBtn = null;
         tuneVolLabel = null;
+        if (had) {
+            View back = overlayReturnFocus;
+            overlayReturnFocus = null;
+            if (back != null && back.isAttachedToWindow() && back.isShown() && back.isFocusable()) {
+                try {
+                    if (!back.isFocusableInTouchMode() && root != null && root.isInTouchMode()) back.setFocusableInTouchMode(true);
+                } catch (Throwable ignored) {}
+                boolean ok = false;
+                try { ok = back.requestFocus(); } catch (Throwable ignored) {}
+                if (!ok) {
+                    try { back.requestFocusFromTouch(); } catch (Throwable ignored) {}
+                }
+            }
+        }
     }
 
     private static final class Overlay {
@@ -3326,31 +3447,47 @@ final class KtvPage implements ModulePage {
     }
 
     private void confirmOverlay(String msg, final Runnable yes) {
+        final boolean tv = isTvLike();
         LinearLayout panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER);
         panel.setBackground(round(0xEE1A0A3D, 12, 1, 0x55B070FF));
-        panel.setPadding(dp(28), dp(20), dp(28), dp(20));
-        TextView m = tv(msg, 17, C_WHITE, true);
+        panel.setPadding(fpix(tv ? 28 : 18), fpix(tv ? 20 : 16), fpix(tv ? 28 : 18), fpix(tv ? 20 : 16));
+        TextView m = otv(msg, tv ? 17f : 15.5f, C_WHITE, true);
         m.setGravity(Gravity.CENTER);
         m.setLineSpacing(0, 1.15f);
         int rw = root != null && root.getWidth() > 0 ? root.getWidth() : ctx.getResources().getDisplayMetrics().widthPixels;
-        m.setMaxWidth(Math.max(dp(220), Math.min(dp(600), (int) (rw * 0.62f))));
+        int maxW = tv
+            ? Math.max(dp(220), Math.min(dp(600), (int) (rw * 0.62f)))
+            : Math.max(fpix(200), Math.min(fpix(420), (int) (rw * 0.86f)));
+        m.setMaxWidth(maxW);
         panel.addView(m, new LinearLayout.LayoutParams(-2, -2));
+        // 窄屏（手机竖屏 / 小屏）按钮竖排，宽屏横排
+        final boolean narrow = rw < fpix(360);
         LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setOrientation(narrow ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
         TextView ok = pill("确定", () -> { closeOverlay(); yes.run(); });
         TextView cancel = pill("取消", this::closeOverlay);
-        ok.setPadding(dp(24), 0, dp(24), 0);
-        cancel.setPadding(dp(24), 0, dp(24), 0);
-        ok.setMinWidth(dp(108));
-        cancel.setMinWidth(dp(108));
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-2, dp(36));
-        olp.setMargins(dp(8), dp(16), dp(5), 0);
+        int padH = fpix(tv ? 24 : 18);
+        ok.setPadding(padH, 0, padH, 0);
+        cancel.setPadding(padH, 0, padH, 0);
+        ok.setMinWidth(fpix(tv ? 108 : 124));
+        cancel.setMinWidth(fpix(tv ? 108 : 124));
+        if (!tv) {
+            // 手机触摸尺寸：标准字号 + 更厚的按钮
+            ok.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f);
+            cancel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f);
+        }
+        int btnH = fpix(tv ? 36 : 44);
+        int gap = fpix(tv ? 6 : 10);
+        int topGap = fpix(tv ? 16 : 14);
+        int btnW = narrow ? Math.max(fpix(200), maxW) : -2;
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(btnW, btnH);
+        olp.setMargins(gap, topGap, gap, 0);
         row.addView(ok, olp);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, dp(36));
-        clp.setMargins(dp(5), dp(16), dp(8), 0);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(btnW, btnH);
+        clp.setMargins(gap, narrow ? fpix(8) : topGap, gap, 0);
         row.addView(cancel, clp);
         panel.addView(row, new LinearLayout.LayoutParams(-2, -2));
         showOverlay(panel);
@@ -3882,11 +4019,81 @@ final class KtvPage implements ModulePage {
 
     private void handlePlayerError(String reason) {
         int token = playToken;
+        // IJK 播不了 → 换 Exo 内核再试一次；还不行 → 系统播放器再试一次；都失败才切下一首
+        if (fallbackBackend(reason, true)) return;
         try { if (player != null) player.reset(); } catch (Exception ignored) {}
         prepared = false;
         startingPlayback = false;
         startWhenPrepared = false;
         failAndNext(reason, token);
+    }
+
+    /** 播放内核兜底：IJK → Exo（宿主/APK 里有 Exo 时）→ 系统 MediaPlayer。返回 true 表示已换内核重试。 */
+    private boolean fallbackBackend(String why, boolean allowSystem) {
+        if (destroyed || !pageActive || activePage != this || player == null) return false;
+        long pos = 0;
+        try { pos = player.getCurrentPosition(); } catch (Throwable ignored) {}
+        if (player.isIjk() && !exoFallbackTried) {
+            exoFallbackTried = true;
+            KtvPlayer np = KtvPlayer.createExo(ctx);
+            KtvLog.d("backend fallback exo why=" + why + " ok=" + (np != null));
+            if (np != null) {
+                switchPlayer(np, pos, "IJK 播放失败，已换 Exo 内核重试");
+                return true;
+            }
+        }
+        if (allowSystem && !systemFallbackTried && !player.isMpBackend()) {
+            systemFallbackTried = true;
+            KtvLog.d("backend fallback system why=" + why);
+            try {
+                switchPlayer(KtvPlayer.create(true), pos, "已换系统播放器内核重试");
+                return true;
+            } catch (Throwable t) {
+                KtvLog.d("backend fallback system fail " + t);
+            }
+        }
+        return false;
+    }
+
+    /** 换播放内核后，把当前歌曲、画面和进度原样接上继续播。 */
+    private void switchPlayer(KtvPlayer np, long resumePos, String msg) {
+        final int token = playToken;
+        try { if (player != null) { player.pause(); player.release(); } } catch (Throwable ignored) {}
+        player = np;
+        KtvLog.d("switch backend=" + np.backendName() + " resume=" + resumePos + " song="
+            + (Core.current == null ? "" : Core.current.name));
+        configurePlayer(np);
+        bindPlayerListeners(np);
+        if (videoSurface == null && texture != null && texture.isAvailable()) attachSurface(texture.getSurfaceTexture());
+        if (videoSurface != null) { try { np.setSurface(videoSurface); } catch (Throwable ignored) {} }
+        // 新内核重新开始：把音频侧车状态清一遍
+        audioTier = 0;
+        audioTriedMask = 0;
+        audioGivenUp = false;
+        audioFallbackStarted = false;
+        audioIssueLogged = false;
+        audioSelectRetries = 0;
+        prepared = false;
+        startingPlayback = true;
+        startWhenPrepared = true;
+        pendingSeekMs = resumePos > 1200 ? (int) Math.min(Integer.MAX_VALUE - 1000L, resumePos) : -1;
+        prepareToken = token;
+        applyVolume();
+        try {
+            String source = currentUrl == null ? "" : currentUrl;
+            if (source.startsWith("file://")) {
+                String path = Uri.parse(source).getPath();
+                source = path != null ? path : source.substring(7);
+            }
+            np.setDataSource(source);
+            np.prepareAsync();
+        } catch (Throwable e) {
+            KtvLog.d("switch backend prepare fail " + e);
+            handlePlayerError("切换播放内核失败：" + e.getMessage());
+            return;
+        }
+        setStatus(msg + "：" + (Core.current == null ? "" : Core.current.name));
+        refreshNow();
     }
 
     private void applyVolume() {
@@ -4083,6 +4290,8 @@ final class KtvPage implements ModulePage {
         audioTriedMask = 0;
         audioGivenUp = false;
         audioFallbackStarted = false;
+        exoFallbackTried = false;
+        systemFallbackTried = false;
         currentAudioPlan = null;
         if (player != null) { try { player.pause(); } catch (Exception ignored) {} }
         prepared = false;
@@ -4225,6 +4434,7 @@ final class KtvPage implements ModulePage {
     private void onAudioPlanReady(int[] plan) {
         currentAudioPlan = plan;
         if (destroyed || player == null || audioGivenUp || audioTier != 0) return;
+        if (player.isExo()) return; // Exo 内核自己解音频（含硬解失败自动换软件解码器），不用侧车
         if (plan == null || plan.length == 0) return;
         int ord = currentAudioOrdinal();
         int kind = plan[Math.max(0, Math.min(ord, plan.length - 1))];
@@ -4431,6 +4641,8 @@ final class KtvPage implements ModulePage {
             refreshNow();
             return;
         }
+        // 软解 / 系统解码器都试过了：换 Exo 内核再试一次（Exo 自带解码器切换兜底）
+        if (!exoFallbackTried && fallbackBackend(why, false)) return;
         // 兜底都试过了：放弃音频，画面继续，绝不切歌
         audioGivenUp = true;
         player.stopSidecarAndUnmute();

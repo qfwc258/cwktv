@@ -141,6 +141,8 @@ final class KtvPlayer {
 
     boolean isExo() { return exo != null; }
 
+    boolean isMpBackend() { return mp != null; }
+
     String backendName() {
         return exo != null ? "exo" : (ijk != null ? "ijk" : "media");
     }

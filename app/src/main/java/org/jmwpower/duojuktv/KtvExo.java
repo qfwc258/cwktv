@@ -336,11 +336,19 @@ final class KtvExo {
                             Object v = call(args[0], "getWidth");
                             if (v instanceof Integer) w = (Integer) v;
                         } catch (Throwable ignored) {
+                            try {
+                                Object v = args[0].getClass().getField("width").get(args[0]);
+                                if (v instanceof Integer) w = (Integer) v;
+                            } catch (Throwable ignored2) {}
                         }
                         try {
                             Object v = call(args[0], "getHeight");
                             if (v instanceof Integer) h = (Integer) v;
                         } catch (Throwable ignored) {
+                            try {
+                                Object v = args[0].getClass().getField("height").get(args[0]);
+                                if (v instanceof Integer) h = (Integer) v;
+                            } catch (Throwable ignored2) {}
                         }
                     }
                     if (w > 0 && h > 0) {
@@ -600,16 +608,25 @@ final class KtvExo {
         }
     }
 
+    /** 音轨组里的音轨数：media3 有 getLength()，Exo2 是 public int length 字段，两种都兼容。 */
+    private static int groupLength(Object g) {
+        if (g == null) return 0;
+        try {
+            Object v = call(g, "getLength");
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) {}
+        try {
+            java.lang.reflect.Field f = g.getClass().getField("length");
+            Object v = f.get(g);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
     int audioTrackCount() {
         List<Object> groups = audioGroups();
         int count = 0;
-        for (Object g : groups) {
-            try {
-                Object v = call(g, "getLength");
-                if (v instanceof Integer) count += (Integer) v;
-            } catch (Throwable ignored) {
-            }
-        }
+        for (Object g : groups) count += Math.max(0, groupLength(g));
         return count;
     }
 
@@ -639,13 +656,7 @@ final class KtvExo {
         List<Object> indices = new ArrayList<>();
         List<Boolean> selected = new ArrayList<>();
         for (Object g : groups) {
-            int len;
-            try {
-                Object v = call(g, "getLength");
-                len = v instanceof Integer ? (Integer) v : 0;
-            } catch (Throwable ignored) {
-                len = 0;
-            }
+            int len = Math.max(0, groupLength(g));
             for (int i = 0; i < len; i++) {
                 boolean sel = false;
                 try {

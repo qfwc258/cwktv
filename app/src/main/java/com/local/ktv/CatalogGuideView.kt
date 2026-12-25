@@ -1,0 +1,184 @@
+package com.local.ktv
+
+import android.content.Context
+import androidx.core.content.ContextCompat
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+
+/**
+ * 非阻塞曲库引导浮层。
+ *
+ * 首次运行（官方 Muse 曲库尚未初始化）时，App 直接进入主界面，由本浮层提供
+ * 「下载官方曲库 / 下载多聚曲库 / 选择曲库文件 / 重新扫描」入口；下载完成后
+ * 自动启用曲库并隐藏浮层。整个过程不铺满全屏、不拦截背后页面交互、不抢焦点。
+ */
+class CatalogGuideView(
+    context: Context,
+    private val actions: Actions,
+) : FrameLayout(context) {
+
+    interface Actions {
+        fun onDownloadMuse()
+        fun onDownloadDuoju()
+        fun onPickFile()
+        fun onRescan()
+        fun onDismiss()
+    }
+
+    private val statusText: TextView
+    private val progressBar: ProgressBar
+    private val progressText: TextView
+    private val btnMuse: Button
+    private val btnDuoju: Button
+    private val btnPick: Button
+    private val btnRescan: Button
+    private val dismissButton: TextView
+    private var lastStatus = ""
+
+    init {
+        TvFocusStyler.suppressFill(this)
+        isClickable = false
+        isFocusable = false
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(30, 16, 52))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.rgb(255, 204, 92))
+            }
+            UiCompat.setElevation(this, dp(10).toFloat())
+        }
+        addView(
+            card,
+            FrameLayout.LayoutParams(
+                minOf(dp(580), resources.displayMetrics.widthPixels - dp(32)),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(76)
+            },
+        )
+
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            TextView(context).apply {
+                text = "♫  曲库引导"
+                setTextColor(Color.rgb(255, 213, 106))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            },
+            LinearLayout.LayoutParams(0, -2, 1f),
+        )
+        dismissButton = TextView(context).apply {
+            text = "收起 ×"
+            setTextColor(Color.rgb(205, 188, 224))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(8), dp(4), dp(4), dp(4))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { actions.onDismiss() }
+        }
+        TvFocusStyler.suppressFill(dismissButton)
+        header.addView(dismissButton, LinearLayout.LayoutParams(-2, -2))
+        card.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        statusText = TextView(context).apply {
+            text = "曲库未初始化：可先浏览界面，选择下载曲库后自动启用"
+            setTextColor(Color.rgb(235, 224, 245))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        card.addView(statusText, LinearLayout.LayoutParams(-1, -2))
+
+        progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+            progressDrawable = runCatching {
+                ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
+            }.getOrNull()
+        }
+        card.addView(progressBar, LinearLayout.LayoutParams(-1, dp(8)))
+        progressText = TextView(context).apply {
+            setTextColor(Color.rgb(255, 213, 106))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            visibility = View.GONE
+            setPadding(0, dp(3), 0, 0)
+        }
+        card.addView(progressText, LinearLayout.LayoutParams(-1, -2))
+
+        val actionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        btnMuse = guideButton("下载官方曲库", primary = true) { actions.onDownloadMuse() }
+        btnDuoju = guideButton("下载多聚曲库", primary = false) { actions.onDownloadDuoju() }
+        actionsRow.addView(btnMuse, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) })
+        actionsRow.addView(btnDuoju, LinearLayout.LayoutParams(0, dp(44), 1f))
+        card.addView(actionsRow, LinearLayout.LayoutParams(-1, -2))
+
+        val moreRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        btnPick = guideButton("选择曲库文件", primary = false) { actions.onPickFile() }
+        btnRescan = guideButton("重新扫描曲库", primary = false) { actions.onRescan() }
+        moreRow.addView(btnPick, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        moreRow.addView(btnRescan, LinearLayout.LayoutParams(0, dp(40), 1f))
+        card.addView(moreRow, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun guideButton(text: String, primary: Boolean, onClick: () -> Unit): Button =
+        Button(context).apply {
+            this.text = text
+            isClickable = true
+            isFocusable = true
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(if (primary) Color.rgb(45, 20, 65) else Color.rgb(242, 232, 252))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (primary) Color.rgb(255, 204, 92) else Color.rgb(74, 46, 106))
+                setStroke(dp(1), if (primary) Color.rgb(255, 204, 92) else Color.rgb(128, 92, 166))
+            }
+            setOnClickListener { onClick() }
+        }
+
+    /** 更新状态；进度为空表示隐藏进度条。 */
+    fun update(message: String, progress: Int?, downloading: Boolean) {
+        if (message != lastStatus) {
+            lastStatus = message
+            statusText.text = message
+        }
+        val showProgress = progress != null
+        progressBar.visibility = if (showProgress) View.VISIBLE else View.GONE
+        progressText.visibility = if (showProgress) View.VISIBLE else View.GONE
+        if (progress != null) {
+            val percent = progress.coerceIn(0, 100)
+            if (progressBar.progress != percent) progressBar.progress = percent
+            val label = if (downloading) "下载中 $percent%" else "处理中 $percent%"
+            if (progressText.text?.toString() != label) progressText.text = label
+        }
+        btnMuse.isEnabled = !downloading
+        btnDuoju.isEnabled = !downloading
+        btnPick.isEnabled = !downloading
+        btnRescan.isEnabled = !downloading
+        dismissButton.isEnabled = !downloading
+        btnMuse.text = if (downloading) "请稍候…" else "下载官方曲库"
+        btnDuoju.text = if (downloading) "请稍候…" else "下载多聚曲库"
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density + 0.5f).toInt()
+}

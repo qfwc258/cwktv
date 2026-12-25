@@ -65,29 +65,26 @@ jobs:
           echo "tag=v${VERSION_NAME_BASE}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
-      - name: 构建 APK
+      - name: 构建 APK（Gradle，沿用 signing/kj.keystore 原签名）
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
-          chmod +x build-app.sh
-          ./build-app.sh
-          ls -la 多聚K歌-v*.apk
+          chmod +x gradlew
+          ./gradlew assembleRelease -x lintVitalRelease
+          cp app/build/outputs/apk/release/app-release.apk "cwktv-v${VERSION_NAME}.apk"
+          ls -la cwktv-v*.apk
 
       - name: 校验 APK 并生成发布用文件名
         env:
           VER_NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
-          for f in 多聚K歌-v*.apk; do
-            echo "== $f $(stat -c%s "$f") bytes"
-            apksigner verify --print-certs "$f" | head -3
-            aapt2 dump badging "$f" | head -3
-          done
-          # GitHub Release 附件名不支持中文，发布时改用英文名（APK 内容不变）
-          cp "多聚K歌-v${VER_NAME}-arm64.apk"  "cwktv-v${VER_NAME}-arm64.apk"
-          cp "多聚K歌-v${VER_NAME}-armv7a.apk" "cwktv-v${VER_NAME}-armv7a.apk"
-          ls -la cwktv-v*.apk
+          f="cwktv-v${VER_NAME}.apk"
+          echo "== $f $(stat -c%s "$f") bytes"
+          apksigner verify --print-certs "$f" | head -3
+          aapt2 dump badging "$f" | head -3
 
       - name: 生成 Release 说明
         env:
@@ -96,13 +93,12 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "多聚K歌 v${VER_NAME} 独立版（versionCode ${VER_CODE}）"
+            echo "麦动 KTV v${VER_NAME}（versionCode ${VER_CODE}，沿用 cwktv 原签名密钥自动构建）"
             echo
             echo "本次构建：run #${{ github.run_number }}，提交 ${{ github.sha }}"
             echo
-            echo "### 安装包（GitHub 附件名不支持中文，APK 内外名称仍为 多聚K歌）"
-            echo "- cwktv-v${VER_NAME}-arm64.apk（多聚K歌 arm64-v8a，64 位设备 / 电视）"
-            echo "- cwktv-v${VER_NAME}-armv7a.apk（多聚K歌 armeabi-v7a，32 位老设备）"
+            echo "### 安装包"
+            echo "- cwktv-v${VER_NAME}.apk（arm64-v8a / armeabi-v7a 双 ABI）"
             echo
             echo "### 本版改动"
             awk '/^## 本版改动/{p=1;next} /^## 目录结构/{p=0} p' README.md || true
@@ -117,9 +113,8 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            cwktv-v${VER_NAME}-arm64.apk \
-            cwktv-v${VER_NAME}-armv7a.apk \
-            --title "多聚K歌 v${VER_NAME} build.${{ github.run_number }}" \
+            "cwktv-v${VER_NAME}.apk" \
+            --title "麦动 KTV v${VER_NAME} build.${{ github.run_number }}" \
             --notes-file RELEASE_NOTES.txt \
             --latest
 

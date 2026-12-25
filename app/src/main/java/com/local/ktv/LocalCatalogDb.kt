@@ -1,0 +1,1217 @@
+package com.local.ktv
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.util.Base64
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.math.min
+
+/**
+ * 多聚 KTV 本地曲库引擎（移植自 qfwc258/cwktv 的 Core 曲库部分）。
+ *
+ * 功能：
+ * 1. 识别通用 KTV SQLite 曲库（song / songs / ktv_song / song_list … 表），
+ *    自动探测编号、歌名、歌手、语种、分类、热度与直链列；
+ * 2. 选择本地曲库文件（.db / .sqlite / .sqlite3）并导入到统一目录；
+ * 3. 从官方接口下载最新曲库（约 110MB，支持 Range 断点续传）；
+ * 4. 重新扫描常见存储位置中的可用曲库；
+ * 5. 提供与 [MuseDatabase] 同名的查询适配方法，使麦动全部点歌/检索/歌手/分类
+ *    界面无需改动即可直接使用所选本地曲库；
+ * 6. 播放取址：优先使用曲库内直链，否则按数字编号走多聚内置解析接口。
+ *
+ * 与官方 Muse 曲库的关系：本引擎只接管用户通过「选择曲库文件 / 下载曲库 /
+ * 重新扫描曲库」显式选中的外部曲库；点「重置曲库」即可回到官方 Muse 曲库。
+ */
+object LocalCatalogDb {
+    private const val TAG = "LocalCatalogDb"
+    private const val PREF_NAME = "duoju_local_catalog"
+    private const val KEY_PATH = "db_path"
+    private const val KEY_RESET = "db_reset"
+
+    private const val AES_KEY = "K2q3kuCJEJex1RvkrmGUX4SnTWNeLprp"
+    private const val UA = "okhttp/3.8.0"
+    private const val PLAY_URL = "http://song.mysoto.cc/lycoosong/client/v5/song/query/url"
+    private val DB_BASES = arrayOf("http://song.mysoto.cc/lycoosong/", "http://song.mysoto.net/lycoosong/")
+    private const val DB_API = "client/v5/app_db_version/latest"
+    private const val VAL_MAC = "0A0ADB298C24"
+    private const val VAL_SN = "n70LMjY7fCa8OBCO8Y"
+    private const val VAL_SALT = "-1469574415"
+    private const val VAL_SECRET = "MYSOTO_BOOMING"
+    private const val VAL_KEY = "wojiubugaosunimenglalisadeyauoei"
+    private const val VAL_IV = "nglalisadeyanlei"
+
+    val URL_COLS = arrayOf(
+        "url", "play_url", "playurl", "song_url", "mv_url", "video_url", "media_url", "ktv_url",
+        "download_url", "link", "href", "address", "src", "source", "file_url", "file_path",
+        "filepath", "local_path", "file", "filename", "path",
+    )
+    private val PREFERRED_TABLES = arrayOf("song", "songs", "ktv_song", "song_list", "music", "ktv", "media")
+    private val STD_LANGS = arrayOf("国语", "粤语", "闽南语", "英语", "日语", "韩语")
+    private val LANG_FALLBACK = arrayOf(
+        "1" to "国语", "2" to "粤语", "3" to "闽南语", "4" to "英语", "5" to "日语", "6" to "韩语",
+    )
+    private val MEDIA_EXTS = arrayOf(
+        ".mkv", ".mp4", ".m4v", ".ts", ".webm", ".avi", ".mov", ".mp3", ".m4a", ".flac",
+    )
+
+    private val VAL_LOCK = Any()
+    private val URL_CACHE = HashMap<Long, String>()
+    private val URL_CACHE_EXP = HashMap<Long, Long>()
+    private val JSON_DATA = Regex("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+    @Volatile private var valCache = ""
+    @Volatile private var valExp = 0L
+
+    @Volatile private var database: SQLiteDatabase? = null
+    @Volatile private var dbPath: String = ""
+    @Volatile private var songTable: String = "song"
+    private val cols = HashMap<String, String>()
+    private val metaLock = Any()
+    private var metaKey = ""
+    private var metaLoaded = false
+    private val langNameById = HashMap<String, String>()
+    private val langIdsByName = HashMap<String, MutableList<String>>()
+    private val typeNameById = HashMap<String, String>()
+    private val categoryTypeIds = HashMap<String, MutableList<String>>()
+    private val categoryNameById = HashMap<String, String>()
+    private val categoryListCache = ArrayList<String>()
+
+    /** 内部统一存放导入/下载得到的曲库文件。 */
+    val managedDir: File get() = File(AppPaths.databaseDir, "duoju")
+    val managedDbFile: File get() = File(managedDir, "song.db")
+
+    private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
+        ?: throw IllegalStateException("应用尚未初始化")
+
+    private fun prefs(): SharedPreferences =
+        ctx().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    // ────────────────────── 曲库识别 / 校验 ──────────────────────
+
+    private fun detectTable(db: SQLiteDatabase): String {
+        val tables = ArrayList<String>()
+        runCatching {
+            db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
+                while (c.moveToNext()) tables.add(c.getString(0))
+            }
+        }
+        for (prefix in PREFERRED_TABLES) {
+            for (t in tables) if (t.equals(prefix, ignoreCase = true)) return t
+        }
+        for (t in tables) {
+            if (t.startsWith("sqlite_") || t.equals("singer", true) || t.equals("song_type", true)) continue
+            val hasName = runCatching {
+                db.rawQuery("PRAGMA table_info(\"${t.replace("\"", "")}\")", null).use { c ->
+                    var hit = false
+                    while (c.moveToNext()) {
+                        val n = c.getString(1).lowercase(Locale.ROOT)
+                        if (n == "name" || n == "title" || n == "song_name") hit = true
+                    }
+                    hit
+                }
+            }.getOrDefault(false)
+            if (hasName) return t
+        }
+        return ""
+    }
+
+    /** 返回曲库歌曲数；不可识别返回 -1。 */
+    @JvmStatic
+    fun validateDb(file: File?): Long {
+        if (file == null || !file.isFile || file.length() < 1024) return -1L
+        var db: SQLiteDatabase? = null
+        return try {
+            db = SQLiteDatabase.openDatabase(
+                file.absolutePath, null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            )
+            val table = detectTable(db)
+            if (table.isEmpty()) return -1L
+            db.rawQuery("SELECT COUNT(*) FROM \"${table.replace("\"", "")}\"", null).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "validateDb failed: ${file.absolutePath}", e)
+            -1L
+        } finally {
+            runCatching { db?.close() }
+        }
+    }
+
+    private fun tryOpen(file: File): Boolean {
+        if (!file.isFile || file.length() < 1024) return false
+        return runCatching {
+            val db = SQLiteDatabase.openDatabase(
+                file.absolutePath, null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            )
+            val table = detectTable(db)
+            if (table.isEmpty()) { db.close(); return false }
+            val count = db.rawQuery("SELECT COUNT(*) FROM \"${table.replace("\"", "")}\"", null).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            }
+            if (count <= 0) { db.close(); return false }
+            synchronized(this) {
+                database?.close()
+                database = db
+                dbPath = file.absolutePath
+                songTable = table
+                loadColsLocked()
+                resetCachesLocked()
+            }
+            prefs().edit().putString(KEY_PATH, dbPath).putBoolean(KEY_RESET, false).apply()
+            true
+        }.onFailure { Log.w(TAG, "tryOpen failed: ${file.absolutePath}", it) }.getOrDefault(false)
+    }
+
+    private fun loadColsLocked() {
+        cols.clear()
+        val db = database ?: return
+        runCatching {
+            db.rawQuery("PRAGMA table_info(\"${songTable.replace("\"", "")}\")", null).use { c ->
+                while (c.moveToNext()) cols[c.getString(1).lowercase(Locale.ROOT)] = c.getString(1)
+            }
+        }
+    }
+
+    private fun col(vararg names: String): String? {
+        for (n in names) cols[n]?.let { return "\"$it\"" }
+        return null
+    }
+
+    private fun resetCachesLocked() {
+        metaLoaded = false
+        metaKey = ""
+        langNameById.clear(); langIdsByName.clear()
+        typeNameById.clear(); categoryTypeIds.clear()
+        categoryNameById.clear(); categoryListCache.clear()
+        synchronized(VAL_LOCK) { valCache = ""; valExp = 0L }
+    }
+
+    fun currentTable(): String = songTable
+    fun activePath(): String = dbPath
+    fun isOpen(): Boolean = synchronized(this) { database?.isOpen == true }
+
+    fun urlFields(): List<String> {
+        synchronized(this) { return URL_COLS.filter { cols.containsKey(it) }.mapNotNull { cols[it] } }
+    }
+
+    fun countWithUrl(): Long {
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return 0L
+            val list = URL_COLS.mapNotNull { cols[it] }
+            if (list.isEmpty()) return 0L
+            val where = list.joinToString(" OR ") { "\"$it\" IS NOT NULL AND TRIM(CAST(\"$it\" AS TEXT))<>''" }
+            return runCatching {
+                db.rawQuery("SELECT COUNT(*) FROM \"${songTable.replace("\"", "")}\" WHERE $where", null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+            }.getOrDefault(0L)
+        }
+    }
+
+    fun songCount(): Int {
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return 0
+            return runCatching {
+                db.rawQuery("SELECT COUNT(*) FROM \"${songTable.replace("\"", "")}\"", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+        }
+    }
+
+    /** 当前是否处于「外部多聚曲库」模式（含已保存但尚未打开的曲库）。 */
+    fun hasSavedCatalog(): Boolean {
+        val reset = prefs().getBoolean(KEY_RESET, false)
+        val path = prefs().getString(KEY_PATH, "").orEmpty()
+        return !reset && path.isNotEmpty() && File(path).isFile
+    }
+
+    /** 供 [MuseDatabase.open] 调用：若已选中外部曲库则打开并返回 true。 */
+    fun activate(): Boolean {
+        if (isOpen()) return true
+        if (prefs().getBoolean(KEY_RESET, false)) return false
+        val saved = prefs().getString(KEY_PATH, "").orEmpty()
+        if (saved.isEmpty()) return false
+        return tryOpen(File(saved))
+    }
+
+    /** 选择并启用指定曲库文件（不复制文件，直接使用原路径）。 */
+    @Synchronized
+    fun useDbPath(path: String?): String {
+        val file = File(path?.trim().orEmpty())
+        if (!file.isFile) throw IOException("文件不存在：${file.absolutePath}")
+        val count = validateDb(file)
+        if (count < 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${file.name}")
+        if (isOpen() && file.absolutePath == dbPath) return "$dbPath（表 $songTable，$count 首）"
+        if (!tryOpen(file)) throw IOException("打开歌曲库失败（权限或文件损坏）：${file.absolutePath}")
+        return "$dbPath（表 $songTable，$count 首）"
+    }
+
+    /** 导入曲库文件到应用统一管理目录，避免原文件被移动/删除后曲库失效。 */
+    @Synchronized
+    fun importDb(path: String?, progress: ((String) -> Unit)? = null): String {
+        val src = File(path?.trim().orEmpty())
+        if (!src.isFile) throw IOException("文件不存在：${src.absolutePath}")
+        val count = validateDb(src)
+        if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${src.name}")
+        managedDir.mkdirs()
+        val dest = managedDbFile
+        if (src.absolutePath == dest.absolutePath) return useDbPath(dest.absolutePath)
+        val part = File(managedDir, "song.db.importing")
+        val total = src.length()
+        var done = 0L
+        FileInputStream(src).use { input ->
+            FileOutputStream(part).use { output ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                    done += n
+                    if (progress != null && total > 0) {
+                        progress("导入曲库 ${done / 1048576}MB / ${total / 1048576}MB")
+                    }
+                }
+            }
+        }
+        if (validateDb(part) <= 0) {
+            part.delete()
+            throw IOException("导入校验失败，源文件可能不完整")
+        }
+        synchronized(this) {
+            database?.close()
+            database = null
+            dbPath = ""
+        }
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) {
+            part.delete()
+            throw IOException("曲库落盘失败")
+        }
+        return "曲库就绪：" + useDbPath(dest.absolutePath)
+    }
+
+    /** 扫描常见位置的浅层目录，找出可识别的歌曲库 db，按修改时间倒序。 */
+    fun scanCandidates(): List<File> {
+        val found = LinkedHashMap<String, File>()
+        val dirs = arrayOf(
+            "/storage/emulated/0/Download", "/storage/emulated/0/Downloads",
+            "/storage/emulated/0/Documents", "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
+            "/storage/emulated/0/KTV/database", "/storage/emulated/0", "/sdcard/Download", "/sdcard",
+        )
+        for (p in dirs) scanDir(File(p), 0, found)
+        val files = runCatching { ctx().filesDir }.getOrNull()
+        if (files != null) {
+            scanDir(files, 0, found)
+            files.parentFile?.let { scanDir(File(it, "files"), 0, found) }
+        }
+        scanDir(AppPaths.databaseDir, 0, found)
+        scanDir(managedDir, 0, found)
+        val out = ArrayList<File>()
+        for (f in found.values) if (validateDb(f) > 0) out.add(f)
+        out.sortByDescending { it.lastModified() }
+        return out
+    }
+
+    private fun scanDir(dir: File, depth: Int, found: MutableMap<String, File>) {
+        if (depth > 2 || found.size > 200) return
+        val list = runCatching { dir.listFiles() }.getOrNull() ?: return
+        for (f in list) {
+            val n = f.name.lowercase(Locale.ROOT)
+            if (f.isDirectory) {
+                if (!n.startsWith(".") && n != "android") scanDir(f, depth + 1, found)
+            } else if (n.endsWith(".db") || n.endsWith(".sqlite") || n.endsWith(".sqlite3")) {
+                found[f.absolutePath] = f
+            }
+        }
+    }
+
+    /** 重新扫描曲库：关闭当前库，重新从常见目录寻找最新可用曲库。 */
+    @Synchronized
+    fun rescanDb(): String {
+        synchronized(this) {
+            database?.close()
+            database = null
+            dbPath = ""
+            songTable = "song"
+            cols.clear()
+            resetCachesLocked()
+        }
+        prefs().edit().putBoolean(KEY_RESET, false).apply()
+        try {
+            for (f in scanCandidates()) {
+                if (tryOpen(f)) return dbPath
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "rescanDb failed", e)
+        }
+        val saved = prefs().getString(KEY_PATH, "").orEmpty()
+        if (saved.isNotEmpty() && tryOpen(File(saved))) return dbPath
+        return ""
+    }
+
+    /** 重置/断开外部曲库，回到官方 Muse 曲库；不删除磁盘上的 db 文件。 */
+    @Synchronized
+    fun resetDb() {
+        synchronized(this) {
+            database?.close()
+            database = null
+            dbPath = ""
+            songTable = "song"
+            cols.clear()
+            resetCachesLocked()
+        }
+        prefs().edit().remove(KEY_PATH).putBoolean(KEY_RESET, true).apply()
+    }
+
+    fun statusSummary(): String {
+        val path = dbPath.ifEmpty { prefs().getString(KEY_PATH, "").orEmpty() }
+        return if (path.isEmpty()) "未选择" else "$path（表 $songTable，${songCount()} 首）"
+    }
+
+    // ────────────────────── 官方曲库下载 ──────────────────────
+
+    @Throws(Exception::class)
+    fun fetchOfficialDbMeta(): Array<String> {
+        var last: Exception? = null
+        for (base in DB_BASES) {
+            try {
+                val resp = httpPost(base + DB_API, "{}", true)
+                val o = JSONObject(resp)
+                if (o.optInt("statusCode", 0) != 1) throw IOException("曲库接口返回异常")
+                val d = o.optJSONObject("data")
+                val url = d?.optString("url", "")?.trim().orEmpty()
+                if (url.isEmpty()) throw IOException("曲库接口无 url 返回")
+                val ver = d.optString("versionName", "").trim()
+                return arrayOf(ver.ifEmpty { "最新版" }, url)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: IOException("曲库接口无响应")
+    }
+
+    /** 断点续传下载官方曲库并替换当前外部曲库。 */
+    @Synchronized
+    @Throws(Exception::class)
+    fun downloadDb(url: String, progress: ((String) -> Unit)? = null): String {
+        managedDir.mkdirs()
+        val part = File(managedDir, "song.db.part")
+        val dest = managedDbFile
+        var have = if (part.isFile) part.length() else 0L
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 12_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("User-Agent", UA)
+        if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
+        val code: Int
+        try {
+            code = conn.responseCode
+            if (code != 200 && code != 206) throw IOException("下载失败 HTTP $code")
+            if (code == 200) have = 0L
+            val total = conn.getHeaderFieldLong("Content-Length", -1L) + have
+            conn.inputStream.use { input ->
+                FileOutputStream(part, have > 0).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var done = have
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        done += n
+                        if (progress != null) {
+                            progress("下载曲库 ${done / 1048576}MB" +
+                                (if (total > 0) " / ${total / 1048576}MB" else ""))
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+        val count = validateDb(part)
+        if (count <= 0) {
+            part.delete()
+            throw IOException("下载文件不是可识别的歌曲库（无 song 等歌曲表数据）")
+        }
+        synchronized(this) {
+            database?.close()
+            database = null
+            dbPath = ""
+        }
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) throw IOException("曲库落盘失败")
+        return "曲库就绪：" + useDbPath(dest.absolutePath)
+    }
+
+    // ────────────────────── 播放取址 ──────────────────────
+
+    /** 曲库行内的直链 / 本地媒体路径解析。 */
+    @JvmStatic
+    fun directUrlFromRow(raw: String?): String {
+        var v = raw?.trim().orEmpty()
+        if (v.isEmpty()) return ""
+        if (v.startsWith("{") || v.startsWith("[")) {
+            runCatching {
+                val url = findUrlInJson(if (v.startsWith("{")) JSONObject(v) else JSONArray(v))
+                if (!url.isNullOrEmpty()) v = url
+            }
+        }
+        for (part in v.split(Regex("[;|]+"))) {
+            val p = part.trim().trim('"')
+            if (p.startsWith("http://") || p.startsWith("https://") || p.startsWith("content://")) return p
+            if (p.startsWith("file://")) return p
+            if (p.startsWith("/") && File(p).isFile()) return "file://$p"
+        }
+        val p = v.replace('\\', '/')
+        for (base in localDirs()) {
+            val f = File(base, p)
+            if (f.isFile) return "file://${f.absolutePath}"
+        }
+        return ""
+    }
+
+    private fun findUrlInJson(o: Any?): String? {
+        if (o is JSONObject) {
+            val it = o.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = o.opt(k)
+                if (v is String && (v.startsWith("http") &&
+                        (k.lowercase(Locale.ROOT).contains("url") ||
+                            v.contains(".mkv") || v.contains(".mp4")))) return v
+                findUrlInJson(v)?.let { return it }
+            }
+        } else if (o is JSONArray) {
+            for (i in 0 until o.length()) findUrlInJson(o.opt(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun localDirs(): List<File> {
+        val out = LinkedHashMap<String, File>()
+        dbPath.takeIf(String::isNotEmpty)?.let { File(it).parentFile?.let { p -> out[p.absolutePath] = p } }
+        arrayOf(
+            "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
+            "/storage/emulated/0/Download/ktv", "/storage/emulated/0/Download/KTV",
+            "/storage/emulated/0/Movies/ktv", "/storage/emulated/0/Music/ktv",
+            "/storage/emulated/0/Download", "/storage/emulated/0",
+        ).forEach { out[it] = File(it) }
+        runCatching { ctx().filesDir.absolutePath.let { out[it] = File(it) } }
+        return out.values.toList()
+    }
+
+    /**
+     * 按歌曲编号取播放地址；供 [Song.getDownloadUrl] 在外部曲库模式下调用。
+     * 仅对外部曲库模式生效，避免干扰官方 Muse 曲库取址。
+     */
+    @JvmStatic
+    fun resolveByNumber(number: String?): String? {
+        if (!isOpen()) return null
+        val num = number?.trim()?.toLongOrNull() ?: return null
+        if (num < 0) return null
+        return runCatching { builtinPlayUrl(num) }.onFailure {
+            Log.w(TAG, "builtinPlayUrl failed: $num", it)
+        }.getOrNull()
+    }
+
+    private fun builtinPlayUrl(num: Long): String {
+        val now = System.currentTimeMillis()
+        synchronized(URL_CACHE) {
+            val cached = URL_CACHE[num]
+            val exp = URL_CACHE_EXP[num]
+            if (cached != null && exp != null && now < exp) return cached
+        }
+        var lastErr = ""
+        repeat(2) {
+            try {
+                val resp = httpPost(PLAY_URL, aesEcb(true, "{\"number\":$num}"), true).trim()
+                    .let { if (it.startsWith("\"") && it.endsWith("\"") && it.length >= 2) it.substring(1, it.length - 1) else it }
+                val plain = aesEcb(false, resp)
+                val data = JSON_DATA.find(plain)?.groupValues?.getOrNull(1)?.let { unescapeJson(it) }.orEmpty()
+                if (data.startsWith("http")) {
+                    synchronized(URL_CACHE) {
+                        URL_CACHE[num] = data
+                        URL_CACHE_EXP[num] = System.currentTimeMillis() + 600_000L
+                    }
+                    return data
+                }
+                lastErr = plain.take(120)
+            } catch (t: Throwable) {
+                lastErr = t.toString()
+            }
+            resetValidator()
+        }
+        throw IOException("内置播放解析失败：$lastErr")
+    }
+
+    private fun unescapeJson(str: String): String {
+        if (!str.contains('\\')) return str
+        val sb = StringBuilder(str.length)
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (ch != '\\' || i + 1 >= str.length) {
+                sb.append(ch); i++; continue
+            }
+            when (val nx = str[i + 1]) {
+                'b' -> sb.append('\b')
+                'f' -> sb.append('\u000C')
+                'n' -> sb.append('\n')
+                'r' -> sb.append('\r')
+                't' -> sb.append('\t')
+                'u' -> {
+                    if (i + 5 < str.length) {
+                        runCatching { sb.append(Integer.parseInt(str.substring(i + 2, i + 6), 16).toChar()) }
+                            .onFailure { sb.append("\\u") }
+                        i += 5
+                    } else {
+                        sb.append("\\u")
+                        i++
+                    }
+                }
+                else -> sb.append(nx)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
+    // ────────────────────── 官方接口签名 ──────────────────────
+
+    private fun md5Hex(str: String): String {
+        val digest = MessageDigest.getInstance("MD5").digest(str.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 255) }
+    }
+
+    private fun resetValidator() {
+        synchronized(VAL_LOCK) { valCache = ""; valExp = 0L }
+    }
+
+    private fun validator(): String {
+        synchronized(VAL_LOCK) {
+            val now = System.currentTimeMillis()
+            if (valCache.isNotEmpty() && now < valExp) return valCache
+            try {
+                val ts = now.toString()
+                val sign = md5Hex(md5Hex(VAL_SN + VAL_MAC + ts + VAL_SALT + VAL_SECRET) + VAL_MAC + VAL_SN)
+                val json = "{\"mac\":\"$VAL_MAC\",\"sign\":\"$sign\",\"sn\":\"$VAL_SN\"," +
+                    "\"timestamp\":\"$ts\",\"status\":\"success\"}"
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(
+                    Cipher.ENCRYPT_MODE,
+                    SecretKeySpec(VAL_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
+                    IvParameterSpec(VAL_IV.toByteArray(StandardCharsets.UTF_8)),
+                )
+                valCache = Base64.encodeToString(cipher.doFinal(json.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
+                valExp = now + 150_000L
+            } catch (t: Throwable) {
+                valCache = ""; valExp = 0L
+            }
+            return valCache
+        }
+    }
+
+    private fun aesEcb(encrypt: Boolean, data: String): String {
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(
+            if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,
+            SecretKeySpec(AES_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
+        )
+        return if (encrypt) {
+            Base64.encodeToString(cipher.doFinal(data.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
+        } else {
+            String(cipher.doFinal(Base64.decode(data, Base64.DEFAULT)), StandardCharsets.UTF_8)
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun httpPost(url: String, body: String, withValidator: Boolean): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 30_000
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("User-Agent", UA)
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        if (withValidator) validator().takeIf(String::isNotEmpty)?.let { conn.setRequestProperty("validator", it) }
+        conn.doOutput = true
+        try {
+            conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val msg = runCatching { conn.errorStream?.bufferedReader()?.use { r -> r.readText() } }.getOrNull().orEmpty()
+                throw IOException("HTTP $code ${msg.take(80)}")
+            }
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    // ────────────────────── 元数据（语种 / 分类） ──────────────────────
+
+    private fun hasTable(name: String): Boolean = runCatching {
+        synchronized(this) {
+            database?.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE",
+                arrayOf(name),
+            )?.use { it.moveToFirst() } == true
+        }
+    }.getOrDefault(false)
+
+    private fun ensureMetaLocked() {
+        val key = "$dbPath|$songTable"
+        if (metaLoaded && key == metaKey) return
+        metaKey = key; metaLoaded = true
+        langNameById.clear(); langIdsByName.clear()
+        typeNameById.clear(); categoryTypeIds.clear()
+        categoryNameById.clear(); categoryListCache.clear()
+        val db = database ?: return
+        if (hasTable("song_language")) {
+            runCatching {
+                db.rawQuery("SELECT id, name FROM song_language", null).use { c ->
+                    while (c.moveToNext()) {
+                        val id = str(c, 0); val nm = str(c, 1)
+                        if (id.isEmpty() || nm.isEmpty()) continue
+                        langNameById[id] = nm
+                        langIdsByName.getOrPut(nm) { ArrayList() }.add(id)
+                    }
+                }
+            }
+        }
+        if (langIdsByName.isEmpty()) {
+            for ((id, nm) in LANG_FALLBACK) {
+                langNameById[id] = nm
+                langIdsByName[nm] = arrayListOf(id)
+            }
+        }
+        if (hasTable("song_category")) {
+            runCatching {
+                db.rawQuery("SELECT id, name FROM song_category ORDER BY id", null).use { c ->
+                    while (c.moveToNext()) {
+                        val id = str(c, 0); val nm = str(c, 1)
+                        if (id.isEmpty() || nm.isEmpty()) continue
+                        categoryNameById[id] = nm
+                        categoryListCache.add(nm)
+                    }
+                }
+            }
+        }
+        if (hasTable("song_type")) {
+            val hasCatCol = runCatching {
+                db.rawQuery("PRAGMA table_info(song_type)", null).use { c ->
+                    var hit = false
+                    while (c.moveToNext()) if (c.getString(1).equals("category_id", true)) hit = true
+                    hit
+                }
+            }.getOrDefault(false)
+            runCatching {
+                db.rawQuery(
+                    "SELECT id, name" + (if (hasCatCol) ", category_id" else "") + " FROM song_type ORDER BY id",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = str(c, 0); val nm = str(c, 1)
+                        if (id.isEmpty() || nm.isEmpty()) continue
+                        typeNameById[id] = nm
+                        if (hasCatCol) {
+                            val catId = str(c, 2)
+                            categoryTypeIds.getOrPut(categoryNameById[catId].orEmpty().ifEmpty { catId }) {
+                                ArrayList()
+                            }.add(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun langName(v: String?): String {
+        val key = v?.trim().orEmpty()
+        synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            return langNameById[key] ?: key.ifEmpty { "其他" }
+        }
+    }
+
+    private fun langIdsFor(name: String?): List<String> {
+        val key = name?.trim().orEmpty()
+        if (key.isEmpty() || key == "全部") return emptyList()
+        synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            return langIdsByName[key] ?: listOf(key)
+        }
+    }
+
+    private fun str(c: Cursor, i: Int): String = runCatching {
+        c.getString(i)?.trim().orEmpty()
+    }.getOrDefault("")
+
+    // ────────────────────── 查询适配（兼容 MuseDatabase） ──────────────────────
+
+    private fun selectSql(): String {
+        val cNum = col("number", "id", "song_id", "code") ?: "rowid"
+        val cName = col("name", "title", "song_name")
+        val cSinger = col("singer_names", "singer", "singer_name", "artist")
+        val cLang = col("language_id", "language", "lang")
+        val cType = col("type_id", "type", "category")
+        val cHot = col("temperature", "hot", "play_count", "count")
+        val urlCols = URL_COLS.mapNotNull { col(it) }
+        return buildString {
+            append("SELECT $cNum AS n,")
+            append("${cName ?: "''"} AS t,")
+            append("${cSinger ?: "''"} AS s,")
+            append("${cLang ?: "''"} AS l,")
+            append("${cType ?: "''"} AS y,")
+            append("${cHot ?: "0"} AS h")
+            if (urlCols.isEmpty()) append(",'' AS u0")
+            else urlCols.forEachIndexed { i, c -> append(",$c AS u$i") }
+            append(" FROM \"${songTable.replace("\"", "")}\"")
+        }
+    }
+
+    private fun query(
+        where: String? = null,
+        args: Array<String>? = null,
+        order: String? = null,
+        limit: Int = 60,
+        offset: Int = 0,
+    ): MutableList<Song> {
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
+            val sql = buildString {
+                append(selectSql())
+                if (!where.isNullOrEmpty()) append(" WHERE $where")
+                if (!order.isNullOrEmpty()) append(" ORDER BY $order")
+                append(" LIMIT $limit OFFSET $offset")
+            }
+            val out = mutableListOf<Song>()
+            runCatching {
+                db.rawQuery(sql, args).use { c ->
+                    val urlCount = c.columnCount - 6
+                    while (c.moveToNext()) {
+                        val name = str(c, 1)
+                        if (name.isEmpty()) continue
+                        var direct = ""
+                        for (i in 0 until urlCount) {
+                            val v = str(c, 6 + i)
+                            if (v.isNotEmpty()) {
+                                direct = directUrlFromRow(v)
+                                if (direct.isNotEmpty()) break
+                            }
+                        }
+                        val number = str(c, 0)
+                        out += Song().apply {
+                            id = number
+                            dbId = number
+                            title = name
+                            singer = str(c, 2).ifEmpty { "未知歌手" }
+                            singerNames = singer
+                            language = langName(str(c, 3))
+                            category = str(c, 4).ifEmpty { language }
+                            hotScore = runCatching { c.getInt(5) }.getOrDefault(0)
+                            playCount = hotScore
+                            pinyin = initials("$title $singer")
+                            downloadUrl = direct
+                            videoUrl = direct
+                            remote = false
+                            path = direct.removePrefix("file://").takeIf { direct.startsWith("file://") }
+                        }
+                    }
+                }
+            }.onFailure { Log.e(TAG, "query failed: $sql", it) }
+            return out
+        }
+    }
+
+    private fun count(where: String? = null, args: Array<String>? = null): Int {
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return 0
+            val sql = "SELECT COUNT(*) FROM \"${songTable.replace("\"", "")}\"" +
+                (if (where.isNullOrEmpty()) "" else " WHERE $where")
+            return runCatching {
+                db.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            }.getOrDefault(0)
+        }
+    }
+
+    private fun nameCondition(keyword: String, args: MutableList<String>): String {
+        val cName = col("name", "title", "song_name") ?: "name"
+        val latin = keyword.all { it.code < 128 }
+        return if (latin) {
+            args.add(keyword.uppercase(Locale.ROOT).replace("[", "[[]") + "*")
+            "$cName GLOB ?"
+        } else {
+            args.add("%$keyword%")
+            "$cName LIKE ?"
+        }
+    }
+
+    private fun singerCondition(keyword: String, args: MutableList<String>): String {
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: "''"
+        args.add("%$keyword%")
+        return "$cSinger LIKE ?"
+    }
+
+    private fun languageCondition(language: String?, args: MutableList<String>): String {
+        val ids = langIdsFor(language)
+        if (ids.isEmpty()) return ""
+        val cLang = col("language_id", "language", "lang") ?: return ""
+        return if (ids.size == 1) {
+            args.add(ids[0])
+            "$cLang=?"
+        } else {
+            repeat(ids.size) { args.add(ids[it]) }
+            "$cLang IN (${ids.joinToString(",") { "?" }})"
+        }
+    }
+
+    private fun pageArgs(limit: Int, offset: Int) = arrayOf(limit.toString(), offset.toString())
+    private fun orderByHot(): String {
+        val cHot = col("temperature", "hot", "play_count", "count")
+        return if (cHot == null) "rowid DESC" else "$cHot DESC"
+    }
+    private fun initials(value: String): String = buildString {
+        value.forEach { ch ->
+            when (ch) {
+                in 'A'..'Z', in '0'..'9' -> append(ch)
+                in 'a'..'z' -> append(ch.uppercaseChar())
+            }
+        }
+    }.ifEmpty { value }
+
+    fun searchSongs(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return hotSongs(offset, limit)
+        val args = ArrayList<String>()
+        val cond = nameCondition(q, args)
+        val langCond = languageCondition(language, args)
+        args += limit.toString(); args += offset.toString()
+        return query("$cond${if (langCond.isEmpty()) "" else " AND $langCond"}",
+            args.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun searchSongCount(keyword: String?, language: String? = null): Int {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return songCount()
+        val args = ArrayList<String>()
+        val cond = nameCondition(q, args)
+        val langCond = languageCondition(language, args)
+        return count("$cond${if (langCond.isEmpty()) "" else " AND $langCond"}", args.toTypedArray())
+    }
+
+    fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return hotSongs(offset, limit)
+        val args = ArrayList<String>()
+        val cond = singerCondition(q, args)
+        args += limit.toString(); args += offset.toString()
+        return query(cond, args.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun searchSongsBySingerKeywordCount(keyword: String?): Int {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return songCount()
+        val args = ArrayList<String>()
+        return count(singerCondition(q, args), args.toTypedArray())
+    }
+
+    fun hotSongs(offset: Int, limit: Int): MutableList<Song> = query(order = orderByHot(), limit = limit, offset = offset)
+
+    fun hdSongs(offset: Int, limit: Int): MutableList<Song> {
+        val cName = col("name", "title", "song_name") ?: return mutableListOf()
+        return query("$cName LIKE '%(HD)%'", null, orderByHot(), limit, offset)
+    }
+
+    fun quickSongs(limit: Int): MutableList<Song> = query(limit = limit)
+
+    fun songsByLanguage(language: String?, offset: Int, limit: Int): MutableList<Song> {
+        val args = ArrayList<String>()
+        val cond = languageCondition(language, args)
+        return query(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() }, orderByHot(), limit, offset)
+    }
+
+    fun countByLanguage(language: String?): Int {
+        val args = ArrayList<String>()
+        val cond = languageCondition(language, args)
+        return count(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() })
+    }
+
+    fun songsByWordCount(wordCount: Int, offset: Int, limit: Int): MutableList<Song> {
+        if (wordCount <= 0) return hotSongs(offset, limit)
+        val cName = col("name", "title", "song_name") ?: return mutableListOf()
+        return query(if (wordCount >= 6) "length($cName)>=6" else "length($cName)=$wordCount",
+            null, orderByHot(), limit, offset)
+    }
+
+    fun countByWordCount(wordCount: Int): Int {
+        if (wordCount <= 0) return songCount()
+        val cName = col("name", "title", "song_name") ?: return 0
+        return count(if (wordCount >= 6) "length($cName)>=6" else "length($cName)=$wordCount")
+    }
+
+    fun languages(): MutableList<String> {
+        synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            return langIdsByName.keys.sorted().toMutableList()
+        }
+    }
+
+    fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return mutableListOf()
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
+            return runCatching {
+                db.rawQuery(
+                    "SELECT DISTINCT $cSinger FROM \"${songTable.replace("\"", "")}\" " +
+                        "WHERE $cSinger IS NOT NULL AND TRIM($cSinger)<>'' " +
+                        "ORDER BY $cSinger COLLATE NOCASE LIMIT ? OFFSET ?",
+                    pageArgs(limit, offset),
+                ).use { c ->
+                    buildList {
+                        while (c.moveToNext()) {
+                            val n = str(c, 0)
+                            if (n.isNotEmpty()) add(arrayOf<String?>(n, n, "", "", "0", null))
+                        }
+                    }.toMutableList()
+                }
+            }.getOrDefault(mutableListOf())
+        }
+    }
+
+    fun singerCount(area: String? = null, type: String? = null): Int {
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return 0
+        return runCatching {
+            synchronized(this) {
+                database?.rawQuery(
+                    "SELECT COUNT(DISTINCT $cSinger) FROM \"${songTable.replace("\"", "")}\" " +
+                        "WHERE $cSinger IS NOT NULL AND TRIM($cSinger)<>''",
+                    null,
+                )?.use { if (it.moveToFirst()) it.getInt(0) else 0 } ?: 0
+            }
+        }.getOrDefault(0)
+    }
+
+    fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return singers(area, type, offset, limit)
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return mutableListOf()
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
+            return runCatching {
+                db.rawQuery(
+                    "SELECT DISTINCT $cSinger FROM \"${songTable.replace("\"", "")}\" " +
+                        "WHERE $cSinger LIKE ? ORDER BY $cSinger COLLATE NOCASE LIMIT ? OFFSET ?",
+                    arrayOf("%$q%", limit.toString(), offset.toString()),
+                ).use { c ->
+                    buildList {
+                        while (c.moveToNext()) {
+                            val n = str(c, 0)
+                            if (n.isNotEmpty()) add(arrayOf<String?>(n, n, "", "", "0", null))
+                        }
+                    }.toMutableList()
+                }
+            }.getOrDefault(mutableListOf())
+        }
+    }
+
+    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return singerCount(area, type)
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return 0
+        return runCatching {
+            synchronized(this) {
+                database?.rawQuery(
+                    "SELECT COUNT(DISTINCT $cSinger) FROM \"${songTable.replace("\"", "")}\" WHERE $cSinger LIKE ?",
+                    arrayOf("%$q%"),
+                )?.use { if (it.moveToFirst()) it.getInt(0) else 0 } ?: 0
+            }
+        }.getOrDefault(0)
+    }
+
+    private fun singerWhere(singerName: String, args: MutableList<String>): String {
+        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return "0"
+        args.add("%$singerName%")
+        return "$cSinger LIKE ?"
+    }
+
+    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> =
+        songsBySingerName(singerId, offset, limit)
+
+    fun countSongsBySinger(singerId: String): Int = countSongsBySingerName(singerId)
+
+    fun searchSongsBySinger(singerId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+        val args = ArrayList<String>()
+        val cond = singerWhere(singerId, args)
+        val q = keyword?.trim().orEmpty()
+        val where = if (q.isEmpty()) cond else {
+            val nameCond = nameCondition(q, args)
+            "$cond AND $nameCond"
+        }
+        args += limit.toString(); args += offset.toString()
+        return query(where, args.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun countSearchSongsBySinger(singerId: String, keyword: String?): Int {
+        val args = ArrayList<String>()
+        val cond = singerWhere(singerId, args)
+        val q = keyword?.trim().orEmpty()
+        val where = if (q.isEmpty()) cond else {
+            val nameCond = nameCondition(q, args)
+            "$cond AND $nameCond"
+        }
+        return count(where, args.toTypedArray())
+    }
+
+    fun songsBySingerName(singerName: String, offset: Int, limit: Int): MutableList<Song> {
+        val args = ArrayList<String>()
+        val cond = singerWhere(singerName, args)
+        args += limit.toString(); args += offset.toString()
+        return query(cond, args.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun countSongsBySingerName(singerName: String): Int {
+        val args = ArrayList<String>()
+        return count(singerWhere(singerName, args), args.toTypedArray())
+    }
+
+    // 多聚曲库没有麦动专属歌单表：用语种/分类/热度榜单虚拟出等价歌单入口。
+    private fun virtualPlaylists(): MutableList<Array<String?>> {
+        val out = mutableListOf<Array<String?>>()
+        out.add(arrayOf("duoju_hot", "热门排行", "0", "0"))
+        out.add(arrayOf("duoju_new", "最新曲库", "0", "0"))
+        for (lang in languages()) out.add(arrayOf("duoju_lang:$lang", lang, "0", "0"))
+        synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            for (cat in categoryListCache) out.add(arrayOf("duoju_cat:$cat", cat, "0", "0"))
+        }
+        return out
+    }
+
+    fun playlists(offset: Int, limit: Int): MutableList<Array<String?>> =
+        virtualPlaylists().drop(offset).take(limit).toMutableList()
+
+    fun rankPlaylists(): MutableList<Array<String?>> = mutableListOf(
+        arrayOf("duoju_hot", "热门排行", "1", "0"),
+        arrayOf("duoju_new", "最新曲库", "2", "0"),
+    )
+
+    fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
+        songsInPlaylist(playlistId, offset, limit)
+
+    fun rankSongCount(playlistId: String): Int = when (playlistId) {
+        "duoju_hot", "duoju_new", "" -> songCount()
+        else -> playlistSongCount(playlistId)
+    }
+
+    fun playlistSongCount(playlistId: String): Int = when {
+        playlistId.startsWith("duoju_lang:") -> countByLanguage(playlistId.removePrefix("duoju_lang:"))
+        playlistId.startsWith("duoju_cat:") -> songCount()
+        else -> songCount()
+    }
+
+    fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+        val q = keyword?.trim().orEmpty()
+        val all = virtualPlaylists().filter { q.isEmpty() || it[1].orEmpty().contains(q, true) }
+        return all.drop(offset).take(limit).toMutableList()
+    }
+
+    fun categoryPlaylistCount(keyword: String?): Int = categoryPlaylists(keyword, 0, Int.MAX_VALUE).size
+
+    fun tagGroupPlaylists(groupName: String?, offset: Int, limit: Int): MutableList<Array<String?>> = mutableListOf()
+
+    fun tagGroupPlaylistCount(groupName: String?): Int = 0
+
+    fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> = when {
+        playlistId.startsWith("duoju_lang:") ->
+            songsByLanguage(playlistId.removePrefix("duoju_lang:"), offset, limit)
+        playlistId == "duoju_new" -> query(order = "rowid DESC", limit = limit, offset = offset)
+        else -> hotSongs(offset, limit)
+    }
+
+    fun searchSongsInPlaylist(playlistId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return songsInPlaylist(playlistId, offset, limit)
+        val args = ArrayList<String>()
+        val cond = nameCondition(q, args)
+        val langCond = if (playlistId.startsWith("duoju_lang:"))
+            languageCondition(playlistId.removePrefix("duoju_lang:"), args) else ""
+        val where = listOf(cond, langCond).filter(String::isNotEmpty).joinToString(" AND ")
+        return query(where, args.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return playlistSongCount(playlistId)
+        val args = ArrayList<String>()
+        val cond = nameCondition(q, args)
+        val langCond = if (playlistId.startsWith("duoju_lang:"))
+            languageCondition(playlistId.removePrefix("duoju_lang:"), args) else ""
+        val where = listOf(cond, langCond).filter(String::isNotEmpty).joinToString(" AND ")
+        return count(where, args.toTypedArray())
+    }
+
+    fun songById(songId: String?): Song? {
+        if (songId == null) return null
+        val cNum = col("number", "id", "song_id", "code") ?: return null
+        return query("$cNum=?", arrayOf(songId), limit = 1).firstOrNull()
+    }
+
+    fun songsByFilenames(filenames: Collection<String>): MutableList<Song> {
+        if (filenames.isEmpty()) return mutableListOf()
+        val out = mutableListOf<Song>()
+        for (f in filenames.distinct()) {
+            songById(f)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun localPathSongs(): MutableList<Song> {
+        val cPath = col(*URL_COLS) ?: return mutableListOf()
+        return query("TRIM(CAST($cPath AS TEXT)) LIKE '%/%'", null, limit = 500)
+    }
+
+    /** 主线程兜底不发起网络请求；多聚编号解析由 IO 线程调用 [resolveByNumber]。 */
+    fun getCloudUrl(musicno: String): String? {
+        val num = musicno.trim().toLongOrNull() ?: return null
+        synchronized(URL_CACHE) {
+            val cached = URL_CACHE[num]
+            val exp = URL_CACHE_EXP[num]
+            return cached?.takeIf { exp != null && System.currentTimeMillis() < exp }
+        }
+    }
+
+    fun formatSize(file: File): String {
+        val n = file.length()
+        return if (n >= 1048576) "${n / 1048576}MB" else "${maxOf(1L, n / 1024)}KB"
+    }
+
+    fun isDbFile(file: File): Boolean {
+        val n = file.name.lowercase(Locale.ROOT)
+        return n.endsWith(".db") || n.endsWith(".sqlite") || n.endsWith(".sqlite3")
+    }
+
+    /** 尝试从路径中解析文件扩展名，用于下载文件名提示。 */
+    fun mediaExt(name: String): String? = MEDIA_EXTS.firstOrNull { name.lowercase(Locale.ROOT).endsWith(it) }
+
+    internal fun clampLimit(limit: Int): Int = min(limit.coerceAtLeast(1), 500)
+}

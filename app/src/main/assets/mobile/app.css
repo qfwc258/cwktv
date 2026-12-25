@@ -48,4 +48,24 @@ nav button.active:before{content:"";position:absolute;top:0;left:50%;transform:t
 .catalog-secondary.wide{grid-column:1/-1}
 .catalog-actions button:disabled{opacity:.45;box-shadow:none}
 .catalog-hint{margin:16px 4px 0;color:#9f8eb0;font-size:11px;line-height:1.6}
+.catalog-picker{margin-top:20px}
+.catalog-files{display:flex;flex-direction:column;gap:8px}
+.catalog-file{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border-radius:13px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);text-align:left}
+.catalog-file.active{background:rgba(255,213,106,.12);border-color:rgba(255,213,106,.55)}
+.catalog-file .file-mark{width:26px;height:26px;border-radius:9px;display:grid;place-items:center;background:rgba(255,213,106,.2);color:var(--gold);font-size:14px;flex:0 0 auto}
+.catalog-file .file-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.catalog-file .file-info b{font-size:13px;color:#f6eefb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.catalog-file .file-info small{font-size:10px;color:#a695b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.catalog-file .file-size{font-size:10px;color:#a695b8;flex:0 0 auto}
 @media(max-width:360px){nav button{font-size:10px}.catalog-actions{gap:8px}.catalog-actions button{font-size:12px}}
+/* 横屏矮屏手机：自动压缩顶部与卡片留白，保持一屏可操作 */
+@media(orientation:landscape) and (max-height:520px){
+  .app-shell{max-width:760px;padding-bottom:calc(64px + env(safe-area-inset-bottom))}
+  .topbar{height:64px;padding:10px 16px 6px}
+  .brand-mark{width:32px;height:32px}
+  .hero-card{min-height:120px}
+  .hero-copy h2{font-size:20px}
+  .controls button{height:46px}
+  nav{height:56px;padding-bottom:4px}
+  .catalog-picker{margin-top:12px}
+}

@@ -65,7 +65,7 @@ jobs:
           echo "tag=v${VERSION_NAME_BASE}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
-      - name: 构建 APK（Gradle，沿用 signing/kj.keystore 原签名）
+      - name: 构建 APK（Gradle，沿用 signing/kj.keystore 原签名，按 ABI 分包）
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
@@ -73,18 +73,22 @@ jobs:
           set -euo pipefail
           chmod +x gradlew
           ./gradlew assembleRelease -x lintVitalRelease
-          cp app/build/outputs/apk/release/app-release.apk "cwktv-v${VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/*-arm64.apk .
+          cp app/build/outputs/apk/release/*-armv7a.apk .
           ls -la cwktv-v*.apk
 
-      - name: 校验 APK 并生成发布用文件名
+      - name: 校验双 ABI APK 签名与 ABI 内容
         env:
           VER_NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
-          f="cwktv-v${VER_NAME}.apk"
-          echo "== $f $(stat -c%s "$f") bytes"
-          apksigner verify --print-certs "$f" | head -3
-          aapt2 dump badging "$f" | head -3
+          for f in "cwktv-v${VER_NAME}-arm64.apk" "cwktv-v${VER_NAME}-armv7a.apk"; do
+            echo "== $f $(stat -c%s "$f") bytes"
+            apksigner verify --print-certs "$f" | head -3
+            aapt2 dump badging "$f" | head -3
+            echo "-- native ABI --"
+            unzip -l "$f" | grep -oE 'lib/(arm64-v8a|armeabi-v7a)/' | sort -u
+          done
 
       - name: 生成 Release 说明
         env:
@@ -97,8 +101,9 @@ jobs:
             echo
             echo "本次构建：run #${{ github.run_number }}，提交 ${{ github.sha }}"
             echo
-            echo "### 安装包"
-            echo "- cwktv-v${VER_NAME}.apk（arm64-v8a / armeabi-v7a 双 ABI）"
+            echo "### 安装包（按 ABI 分别导出）"
+            echo "- cwktv-v${VER_NAME}-arm64.apk（arm64-v8a，64 位手机 / 电视）"
+            echo "- cwktv-v${VER_NAME}-armv7a.apk（armeabi-v7a，32 位老设备）"
             echo
             echo "### 本版改动"
             awk '/^## 本版改动/{p=1;next} /^## 目录结构/{p=0} p' README.md || true
@@ -113,7 +118,8 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            "cwktv-v${VER_NAME}.apk" \
+            "cwktv-v${VER_NAME}-arm64.apk" \
+            "cwktv-v${VER_NAME}-armv7a.apk" \
             --title "麦动 KTV v${VER_NAME} build.${{ github.run_number }}" \
             --notes-file RELEASE_NOTES.txt \
             --latest

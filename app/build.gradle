@@ -14,13 +14,9 @@ android {
         def envCode = System.getenv("VERSION_CODE")
         versionCode (envCode != null && envCode.isInteger() ? envCode.toInteger() : 42)
         versionName (System.getenv("VERSION_NAME") ?: "1.5.10")
-        ndk {
-            // 双 ABI 打包:兼容 64 位(Exynos 1580 等 arm64-v8a)与 32 位设备(极米 Play 超越版
-            // 的 Amlogic 950X2/S905X2 采用 32 位 Android 用户态,必须包含 armeabi-v7a,否则
-            // 会出现 INSTALL_FAILED_NO_MATCHING_ABIS 安装失败)。
-            // Package each ABI's complete IJK set; never mix individual SOs across the two sets.
-            abiFilters "armeabi-v7a", "arm64-v8a"
-        }
+        // ABI 由下方 splits.abi 分别打包为 armv7a / arm64 两个独立 APK，
+        // 兼顾 64 位设备与 32 位 Android 用户态设备（如 Amlogic S905X2）。
+        // 每个 ABI 完整包含自己的 IJK SO 集合，绝不跨 ABI 混用。
         // 曲库已改为官方 Muse 同步(database_publish 不再发布到 Gitee),
         // 不再需要 GITEE_DATABASE_* 构建参数。
 
@@ -69,6 +65,29 @@ android {
         debug {
             debuggable true
             applicationIdSuffix ".qa"
+        }
+    }
+
+    // 按 ABI 分别导出 APK：armv7a 给 32 位设备，arm64 给 64 位设备
+    splits {
+        abi {
+            enable true
+            reset()
+            include "armeabi-v7a", "arm64-v8a"
+            universalApk false
+        }
+    }
+
+    // 每个 ABI 独立 versionCode（base * 10 + ABI 序号），避免同设备升级时冲突
+    def abiVersionCodes = ["armeabi-v7a": 1, "arm64-v8a": 2]
+    applicationVariants.all { variant ->
+        variant.outputs.each { output ->
+            def abi = output.getFilter(com.android.build.OutputFile.ABI)
+            if (abi != null) {
+                output.versionCodeOverride = (variant.versionCode ?: 1) * 10 + (abiVersionCodes[abi] ?: 0)
+            }
+            def shortAbi = abi == "armeabi-v7a" ? "armv7a" : (abi == "arm64-v8a" ? "arm64" : "universal")
+            output.outputFileName = "cwktv-v${variant.versionName}-${shortAbi}.apk"
         }
     }
 

@@ -44,6 +44,9 @@ object LocalCatalogDb {
     private const val TAG = "LocalCatalogDb"
     private const val PREF_NAME = "duoju_local_catalog"
     private const val KEY_PATH = "db_path"
+    private const val KEY_NAME = "db_name"
+    private const val KEY_SOURCE = "db_source"
+    private const val KEY_HISTORY = "db_history"
     private const val KEY_RESET = "db_reset"
 
     private const val AES_KEY = "K2q3kuCJEJex1RvkrmGUX4SnTWNeLprp"
@@ -103,6 +106,58 @@ object LocalCatalogDb {
     private fun prefs(): SharedPreferences =
         ctx().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
+    /** 持久化当前选中的曲库，并写入最近使用列表，方便日后随时切换/更换。 */
+    private fun persistSelection(file: File, source: String) {
+        val name = file.name
+        try {
+            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
+            val cleaned = JSONArray()
+            cleaned.put(JSONObject().put("path", file.absolutePath).put("name", name))
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val p = item.optString("path", "")
+                if (p.isEmpty() || p == file.absolutePath || !File(p).isFile) continue
+                cleaned.put(JSONObject().put("path", p).put("name", item.optString("name", File(p).name)))
+                if (cleaned.length() >= 8) break
+            }
+            prefs().edit()
+                .putString(KEY_PATH, file.absolutePath)
+                .putString(KEY_NAME, name)
+                .putString(KEY_SOURCE, source)
+                .putBoolean(KEY_RESET, false)
+                .putString(KEY_HISTORY, cleaned.toString())
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "persistSelection failed", e)
+            prefs().edit()
+                .putString(KEY_PATH, file.absolutePath)
+                .putString(KEY_NAME, name)
+                .putString(KEY_SOURCE, source)
+                .putBoolean(KEY_RESET, false)
+                .apply()
+        }
+    }
+
+    /** 最近选择过的曲库（名称 → 路径），按最近使用顺序，仅返回目前仍存在的文件。 */
+    fun recentCatalogs(): List<Pair<String, String>> {
+        val out = LinkedHashMap<String, String>()
+        val current = prefs().getString(KEY_PATH, "").orEmpty()
+        if (current.isNotEmpty() && File(current).isFile) {
+            out[current] = prefs().getString(KEY_NAME, "").orEmpty().ifBlank { File(current).name }
+        }
+        runCatching {
+            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val p = item.optString("path", "")
+                if (p.isNotEmpty() && File(p).isFile && !out.containsKey(p)) {
+                    out[p] = item.optString("name", File(p).name)
+                }
+            }
+        }
+        return out.map { (path, name) -> name to path }
+    }
+
     // ────────────────────── 曲库识别 / 校验 ──────────────────────
 
     private fun detectTable(db: SQLiteDatabase): String {
@@ -155,7 +210,7 @@ object LocalCatalogDb {
         }
     }
 
-    private fun tryOpen(file: File): Boolean {
+    private fun tryOpen(file: File, source: String = "pick"): Boolean {
         if (!file.isFile || file.length() < 1024) return false
         return runCatching {
             val db = SQLiteDatabase.openDatabase(
@@ -176,7 +231,7 @@ object LocalCatalogDb {
                 loadColsLocked()
                 resetCachesLocked()
             }
-            prefs().edit().putString(KEY_PATH, dbPath).putBoolean(KEY_RESET, false).apply()
+            persistSelection(file, source)
             true
         }.onFailure { Log.w(TAG, "tryOpen failed: ${file.absolutePath}", it) }.getOrDefault(false)
     }
@@ -251,22 +306,25 @@ object LocalCatalogDb {
         if (prefs().getBoolean(KEY_RESET, false)) return false
         val saved = prefs().getString(KEY_PATH, "").orEmpty()
         if (saved.isEmpty()) return false
-        return tryOpen(File(saved))
+        return tryOpen(File(saved), "restored")
     }
 
-    /** 选择并启用指定曲库文件（不复制文件，直接使用原路径）。 */
+    /** 选择并启用指定曲库文件（不复制文件，直接使用原路径）；选择结果持久化，可随时更换。 */
     @Synchronized
-    fun useDbPath(path: String?): String {
+    fun useDbPath(path: String?, source: String = "pick"): String {
         val file = File(path?.trim().orEmpty())
         if (!file.isFile) throw IOException("文件不存在：${file.absolutePath}")
         val count = validateDb(file)
         if (count < 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${file.name}")
-        if (isOpen() && file.absolutePath == dbPath) return "$dbPath（表 $songTable，$count 首）"
-        if (!tryOpen(file)) throw IOException("打开歌曲库失败（权限或文件损坏）：${file.absolutePath}")
+        if (isOpen() && file.absolutePath == dbPath) {
+            persistSelection(file, source)
+            return "$dbPath（表 $songTable，$count 首）"
+        }
+        if (!tryOpen(file, source)) throw IOException("打开歌曲库失败（权限或文件损坏）：${file.absolutePath}")
         return "$dbPath（表 $songTable，$count 首）"
     }
 
-    /** 导入曲库文件到应用统一管理目录，避免原文件被移动/删除后曲库失效。 */
+    /** 导入曲库文件到应用统一管理目录：按源文件生成独立文件名，避免更换曲库时覆盖旧库。 */
     @Synchronized
     fun importDb(path: String?, progress: ((String) -> Unit)? = null): String {
         val src = File(path?.trim().orEmpty())
@@ -274,8 +332,14 @@ object LocalCatalogDb {
         val count = validateDb(src)
         if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${src.name}")
         managedDir.mkdirs()
-        val dest = managedDbFile
-        if (src.absolutePath == dest.absolutePath) return useDbPath(dest.absolutePath)
+        val safeName = src.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)
+        val digest = runCatching {
+            MessageDigest.getInstance("MD5").digest(src.absolutePath.toByteArray(StandardCharsets.UTF_8))
+        }.getOrNull()
+        val hash = digest?.joinToString("") { "%02x".format(it) }?.take(8) ?: "00000000"
+        val dest = File(managedDir, "song_${safeName}_${hash}.db")
+        if (src.absolutePath == dest.absolutePath) return useDbPath(dest.absolutePath, "import")
+        if (dest.isFile && validateDb(dest) > 0) return useDbPath(dest.absolutePath, "import")
         val part = File(managedDir, "song.db.importing")
         val total = src.length()
         var done = 0L
@@ -307,7 +371,7 @@ object LocalCatalogDb {
             part.delete()
             throw IOException("曲库落盘失败")
         }
-        return "曲库就绪：" + useDbPath(dest.absolutePath)
+        return "曲库就绪：" + useDbPath(dest.absolutePath, "import")
     }
 
     /** 扫描常见位置的浅层目录，找出可识别的歌曲库 db，按修改时间倒序。 */
@@ -345,7 +409,10 @@ object LocalCatalogDb {
         }
     }
 
-    /** 重新扫描曲库：关闭当前库，重新从常见目录寻找最新可用曲库。 */
+    /**
+     * 重新扫描曲库：优先恢复用户已持久化的选择（重扫不静默改掉用户选中的库），
+     * 仅当该库不存在或损坏时，才从常见目录自动寻找最新可用曲库。
+     */
     @Synchronized
     fun rescanDb(): String {
         synchronized(this) {
@@ -356,20 +423,21 @@ object LocalCatalogDb {
             cols.clear()
             resetCachesLocked()
         }
-        prefs().edit().putBoolean(KEY_RESET, false).apply()
+        val saved = prefs().getString(KEY_PATH, "").orEmpty()
+        if (saved.isNotEmpty() && runCatching { tryOpen(File(saved), "rescan") }.getOrDefault(false)) {
+            return dbPath
+        }
         try {
             for (f in scanCandidates()) {
-                if (tryOpen(f)) return dbPath
+                if (tryOpen(f, "rescan")) return dbPath
             }
         } catch (e: Exception) {
             Log.w(TAG, "rescanDb failed", e)
         }
-        val saved = prefs().getString(KEY_PATH, "").orEmpty()
-        if (saved.isNotEmpty() && tryOpen(File(saved))) return dbPath
         return ""
     }
 
-    /** 重置/断开外部曲库，回到官方 Muse 曲库；不删除磁盘上的 db 文件。 */
+    /** 重置/断开外部曲库，回到官方 Muse 曲库；不删除磁盘上的 db 文件与历史记录。 */
     @Synchronized
     fun resetDb() {
         synchronized(this) {
@@ -380,12 +448,27 @@ object LocalCatalogDb {
             cols.clear()
             resetCachesLocked()
         }
-        prefs().edit().remove(KEY_PATH).putBoolean(KEY_RESET, true).apply()
+        prefs().edit()
+            .remove(KEY_PATH).remove(KEY_NAME).remove(KEY_SOURCE)
+            .putBoolean(KEY_RESET, true)
+            .apply()
     }
 
     fun statusSummary(): String {
         val path = dbPath.ifEmpty { prefs().getString(KEY_PATH, "").orEmpty() }
         return if (path.isEmpty()) "未选择" else "$path（表 $songTable，${songCount()} 首）"
+    }
+
+    /** 当前已持久化的曲库路径（含已选中但尚未打开的曲库）。 */
+    fun selectedPath(): String = dbPath.ifEmpty { prefs().getString(KEY_PATH, "").orEmpty() }
+
+    /** 供设置页显示的当前曲库摘要（含持久化名称、歌曲数与完整路径）。 */
+    fun selectionSummary(): String {
+        val path = selectedPath()
+        if (path.isEmpty()) return "当前：官方 Muse 曲库 · 点击选择/更换本地曲库"
+        val name = prefs().getString(KEY_NAME, "").orEmpty().ifBlank { File(path).name }
+        val count = if (isOpen()) songCount() else 0
+        return "当前：$name（${count} 首）· $path"
     }
 
     // ────────────────────── 官方曲库下载 ──────────────────────
@@ -460,7 +543,7 @@ object LocalCatalogDb {
         }
         if (dest.exists()) dest.delete()
         if (!part.renameTo(dest)) throw IOException("曲库落盘失败")
-        return "曲库就绪：" + useDbPath(dest.absolutePath)
+        return "曲库就绪：" + useDbPath(dest.absolutePath, "download")
     }
 
     // ────────────────────── 播放取址 ──────────────────────

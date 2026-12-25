@@ -5,7 +5,7 @@ const uiState = {
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: "",
-  catalog: null, catalogWasReady: true
+  catalog: null, catalogWasReady: true, catalogPath: ""
 };
 
 function escapeHtml(value) {
@@ -67,6 +67,7 @@ function openPage(name) {
   $("#" + name)?.classList.add("active");
   if (name === "queue") loadQueue();
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
+  if (name === "catalog") loadCatalogFiles();
 }
 
 async function refresh() {
@@ -149,12 +150,43 @@ function renderCatalog(catalog) {
     }
   }
   $$("[data-catalog-action]").forEach((button) => { button.disabled = downloading; });
+  setText("#catalogSelected", catalog.selectedName || "未选择");
+  if (catalog.selectedPath && catalog.selectedPath !== uiState.catalogPath) {
+    uiState.catalogPath = catalog.selectedPath;
+    if ($("#catalog")?.classList.contains("active")) loadCatalogFiles();
+  }
   if (ready && !wasReady) {
     toast("曲库已就绪，开始点歌吧");
     const hotList = $("#hotList");
     if (hotList) hotList.innerHTML = "";
     loadHot(1);
   }
+}
+
+/** 列出电视端可切换的曲库文件，点击即更换并持久化。 */
+async function loadCatalogFiles() {
+  const box = $("#catalogFiles");
+  if (!box) return;
+  try {
+    const data = await api("/api/v1/catalog/files");
+    const files = data.files || [];
+    setText("#catalogSelected", data.active ? "已保存当前选择" : "未选择");
+    box.innerHTML = files.length
+      ? files.map((f) => `<button type="button" class="catalog-file${f.active ? " active" : ""}" data-catalog-path="${encodeURIComponent(f.path)}"><span class="file-mark">${f.active ? "✓" : "♫"}</span><span class="file-info"><b>${escapeHtml(f.name)}</b><small>${escapeHtml(f.path)}</small></span><span class="file-size">${formatSize(f.size)}</span></button>`).join("")
+      : '<div class="empty compact">未扫描到曲库文件，可在电视端「选择曲库文件」手动添加</div>';
+  } catch (error) {
+    box.innerHTML = '<div class="empty compact">读取曲库列表失败</div>';
+  }
+}
+
+function escapeHtml(text) {
+  return String(text || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function formatSize(size) {
+  const n = Number(size) || 0;
+  if (n <= 0) return "";
+  return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
 }
 
 // ─── 均衡器（与设备端 KtvEqualizer 同步，频段由设备真实能力决定）───
@@ -367,6 +399,16 @@ document.addEventListener("click", async (event) => {
       toast(data.started
         ? (action === "rescan" ? "已开始重新扫描曲库" : "已开始在电视端下载曲库")
         : (data.message || "曲库正在下载中"));
+      if (action === "rescan") setTimeout(loadCatalogFiles, 1500);
+      refresh();
+    } catch (error) { toast(error.message); }
+  }
+  if (button.dataset.catalogPath) {
+    try {
+      const selected = decodeURIComponent(button.dataset.catalogPath);
+      const data = await api("/api/v1/catalog/select", { method: "POST", body: JSON.stringify({ path: selected }) });
+      toast(data.started ? "已切换曲库并自动保存" : "切换失败");
+      setTimeout(loadCatalogFiles, 1200);
       refresh();
     } catch (error) { toast(error.message); }
   }

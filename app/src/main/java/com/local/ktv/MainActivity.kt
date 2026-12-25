@@ -479,8 +479,9 @@ class MainActivity : AppCompatActivity() {
                     or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                     or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
         )
-        // 使用新的横屏TV布局
+        // 自动识别屏幕类型：TV/平板锁横屏，手机允许竖屏并启用竖屏布局
         setContentView(R.layout.activity_main)
+        DeviceProfile.applyOrientation(this)
         applyResponsiveLayout()
         if (!hasStoragePermission()) {
             requestStorage()
@@ -857,7 +858,7 @@ class MainActivity : AppCompatActivity() {
         val guide = catalogGuide ?: CatalogGuideView(this, object : CatalogGuideView.Actions {
             override fun onDownloadMuse() = startMuseDbDownload()
             override fun onDownloadDuoju() = confirmDuojuDbDownload()
-            override fun onPickFile() = showDuojuCatalogBrowser(duojuBrowseDir)
+            override fun onPickFile() = showCatalogFilePicker(duojuBrowseDir)
             override fun onRescan() = rescanDuojuCatalog()
             override fun onDismiss() {
                 catalogGuideDismissed = true
@@ -1023,12 +1024,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * XML 保留电视端的大触控/遥控焦点尺寸；窄屏横屏设备在运行时切换紧凑尺寸。
-     * 平板及电视继续使用原始布局，手机不会再因固定 370dp 左栏和顶部按钮而溢出。
+     * 根据屏幕类型与方向重排主界面：
+     * - TV / 平板：沿用 XML 中的大屏横版布局；
+     * - 窄屏横屏手机：紧凑尺寸，避免固定 370dp 左栏溢出；
+     * - 竖屏手机：播放器与分类卡片改为纵向堆叠，铺满屏宽，隐藏占空间的虚拟键盘与海报列。
+     *
+     * 由于 Activity 声明了 orientation|screenSize 配置变化，旋转时不会重建，
+     * 因此每次都显式恢复横向参数，保证横 ↔ 竖可反复切换。
      */
     private fun applyResponsiveLayout() {
         val config = resources.configuration
         compactUi = config.screenWidthDp < 1000 || config.screenHeightDp < 600
+        if (DeviceProfile.isPhonePortrait(this)) {
+            applyPhonePortraitLayout()
+            return
+        }
+        restoreLandscapeLayout()
         if (!compactUi) return
         val widthDp = config.screenWidthDp.coerceAtLeast(480)
         val barHeight = dp(52)
@@ -1081,6 +1092,210 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 手机竖屏：纵向堆叠播放器、快捷卡与分类卡，顶部/底部栏压缩到 48dp。 */
+    private fun applyPhonePortraitLayout() {
+        val bar = dp(48)
+        findViewById<ViewGroup?>(R.id.top_bar)?.apply {
+            layoutParams = layoutParams.apply { height = bar }
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+        findViewById<ViewGroup?>(R.id.bottom_bar)?.apply {
+            layoutParams = layoutParams.apply { height = bar }
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        findViewById<View?>(R.id.text_logo)?.layoutParams =
+            findViewById<View>(R.id.text_logo).layoutParams.apply { width = dp(30); height = dp(30) }
+        findViewById<View?>(R.id.top_brand_name)?.visibility = View.GONE
+        findViewById<View?>(R.id.btn_top_search)?.visibility = View.GONE
+        listOf(
+            R.id.btn_top_order, R.id.btn_top_vocal, R.id.btn_top_next,
+            R.id.btn_top_pause, R.id.btn_top_replay, R.id.btn_top_tone,
+        ).forEach { id ->
+            findViewById<View?>(id)?.apply {
+                layoutParams = layoutParams.apply { width = dp(46) }
+            }
+        }
+        listOf(
+            R.id.text_top_order_label, R.id.btn_top_vocal, R.id.btn_top_next,
+            R.id.btn_top_pause, R.id.btn_top_replay, R.id.btn_top_tone,
+        ).forEach { id ->
+            findViewById<TextView?>(id)?.apply {
+                textSize = 10f
+                setPadding(dp(2), paddingTop, dp(2), paddingBottom)
+            }
+        }
+        findViewById<FrameLayout?>(R.id.content_frame)?.let { frame ->
+            (frame.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                topMargin = bar
+                bottomMargin = bar
+                frame.layoutParams = this
+            }
+        }
+        // 子页面：左列播放器置顶全宽 + 右列内容占满剩余高度
+        findViewById<LinearLayout?>(R.id.main_layout)?.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        findViewById<LinearLayout?>(R.id.left_column)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1; height = dp(216); weight = 0f
+                leftMargin = 0; rightMargin = 0; bottomMargin = dp(6)
+            }
+        }
+        findViewById<View?>(R.id.player_container)?.layoutParams =
+            findViewById<View>(R.id.player_container).layoutParams.apply { height = dp(184) }
+        findViewById<View?>(R.id.keyboard_area)?.visibility = View.GONE
+        findViewById<LinearLayout?>(R.id.right_column)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1; height = 0; weight = 1f
+                leftMargin = 0; rightMargin = 0
+            }
+        }
+        // 首页：播放器 + 快捷卡行，下方三行分类卡铺满屏宽，隐藏海报列
+        findViewById<LinearLayout?>(R.id.home_layout)?.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        (findViewById<View?>(R.id.home_player_container)?.parent as? LinearLayout)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1; height = -2; weight = 0f
+                leftMargin = 0; rightMargin = 0; bottomMargin = dp(6)
+            }
+        }
+        val playerWidth = resources.displayMetrics.widthPixels - dp(16)
+        findViewById<FrameLayout?>(R.id.home_player_container)?.layoutParams =
+            (findViewById<FrameLayout>(R.id.home_player_container).layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1
+                height = ((playerWidth * 9f) / 16f).toInt().coerceAtMost(dp(240))
+                weight = 0f
+                bottomMargin = dp(6)
+            }
+        findViewById<View?>(R.id.home_bottom_cards_row)?.layoutParams =
+            findViewById<View>(R.id.home_bottom_cards_row).layoutParams.apply { height = dp(48) }
+        findViewById<LinearLayout?>(R.id.home_center_column)?.apply {
+            visibility = View.VISIBLE
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1; height = dp(190); weight = 0f
+                leftMargin = 0; rightMargin = 0
+            }
+        }
+        listOf(
+            R.id.home_card_rank, R.id.home_card_song, R.id.home_card_singer, R.id.home_card_local,
+        ).forEach { id ->
+            findViewById<TextView?>(id)?.apply {
+                layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                    width = -1; height = 0; weight = 1f; bottomMargin = dp(4)
+                }
+                textSize = 15f
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+            }
+        }
+        listOf(
+            R.id.home_card_regular, R.id.home_card_favorite, R.id.home_card_category,
+        ).forEach { id ->
+            findViewById<TextView?>(id)?.apply { textSize = 14f; setPadding(dp(8), dp(6), dp(8), dp(6)) }
+        }
+        findViewById<View?>(R.id.home_poster_container)?.visibility = View.GONE
+        homeAspectSpacer?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        homeAspectSpacer = null
+    }
+
+    /** 从竖屏切回横屏时还原 XML 定义的三列/左右列结构。 */
+    private fun restoreLandscapeLayout() {
+        val bar = dp(if (compactUi) 52 else 64)
+        findViewById<ViewGroup?>(R.id.top_bar)?.apply {
+            layoutParams = layoutParams.apply { height = dp(64) }
+            setPadding(dp(10), 0, dp(8), 0)
+        }
+        findViewById<ViewGroup?>(R.id.bottom_bar)?.apply {
+            layoutParams = layoutParams.apply { height = dp(64) }
+            setPadding(dp(10), 0, dp(10), 0)
+        }
+        findViewById<View?>(R.id.text_logo)?.layoutParams =
+            findViewById<View>(R.id.text_logo).layoutParams.apply { width = dp(44); height = dp(44) }
+        findViewById<View?>(R.id.top_brand_name)?.visibility = View.VISIBLE
+        findViewById<View?>(R.id.btn_top_search)?.visibility = View.VISIBLE
+        findViewById<FrameLayout?>(R.id.content_frame)?.let { frame ->
+            (frame.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                topMargin = bar; bottomMargin = bar
+                frame.layoutParams = this
+            }
+        }
+        findViewById<LinearLayout?>(R.id.main_layout)?.apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(45), dp(39), dp(45), dp(31))
+        }
+        findViewById<LinearLayout?>(R.id.left_column)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = dp(370); height = -1; weight = 0f
+                leftMargin = 0; rightMargin = dp(20); bottomMargin = 0
+            }
+        }
+        findViewById<LinearLayout?>(R.id.right_column)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = 0; height = -1; weight = 0.58f
+                leftMargin = 0; rightMargin = 0
+            }
+        }
+        findViewById<LinearLayout?>(R.id.home_layout)?.apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(45), dp(30), dp(45), dp(21))
+        }
+        (findViewById<View?>(R.id.home_player_container)?.parent as? LinearLayout)?.apply {
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = 0; height = -1; weight = 0.55f
+                leftMargin = 0; rightMargin = dp(8); bottomMargin = 0
+            }
+        }
+        findViewById<FrameLayout?>(R.id.home_player_container)?.layoutParams =
+            (findViewById<FrameLayout>(R.id.home_player_container).layoutParams as LinearLayout.LayoutParams).apply {
+                width = -1; height = 0; weight = 1f; bottomMargin = dp(8)
+            }
+        findViewById<View?>(R.id.home_bottom_cards_row)?.layoutParams =
+            findViewById<View>(R.id.home_bottom_cards_row).layoutParams.apply { height = dp(56) }
+        findViewById<LinearLayout?>(R.id.home_center_column)?.apply {
+            visibility = View.VISIBLE
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = 0; height = -1; weight = 0.20f
+                leftMargin = 0; rightMargin = dp(8)
+            }
+        }
+        listOf(
+            R.id.home_card_rank, R.id.home_card_song, R.id.home_card_singer, R.id.home_card_local,
+        ).forEach { id ->
+            findViewById<TextView?>(id)?.apply {
+                layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                    width = -1; height = 0; weight = 1f; bottomMargin = dp(6)
+                }
+            }
+        }
+        findViewById<View?>(R.id.home_poster_container)?.apply {
+            visibility = View.VISIBLE
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                width = 0; height = -1; weight = 0.23f
+                leftMargin = 0; rightMargin = 0
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        DeviceProfile.applyOrientation(this)
+        applyResponsiveLayout()
+        if (window.decorView.isAttachedToWindow) {
+            window.decorView.post {
+                applyHomePlayerAspect()
+                applyHomeBottomCardsScale()
+                catalogGuide?.let { guide ->
+                    (guide.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                        lp.width = minOf(dp(580), resources.displayMetrics.widthPixels - dp(32))
+                        guide.layoutParams = lp
+                    }
+                }
+            }
+        }
+    }
+
     private fun chromeBarHeight(): Int = dp(if (compactUi) 52 else 64)
 
     /**
@@ -1102,6 +1317,7 @@ class MainActivity : AppCompatActivity() {
     private var homeAspectSpacer: View? = null
 
     private fun applyHomePlayerAspect() {
+        if (DeviceProfile.isPhonePortrait(this)) return
         val host = findViewById<FrameLayout?>(R.id.home_player_container) ?: return
         val column = host.parent as? LinearLayout ?: return
         val row = column.parent as? LinearLayout ?: return
@@ -1169,6 +1385,7 @@ class MainActivity : AppCompatActivity() {
      * 字号按卡高等比缩放 —— 无论分辨率/密度如何，左右两侧视觉一致。
      */
     private fun applyHomeBottomCardsScale() {
+        if (DeviceProfile.isPhonePortrait(this)) return
         val row = findViewById<LinearLayout?>(R.id.home_bottom_cards_row) ?: return
         val ref = findViewById<View?>(R.id.home_card_rank) ?: return
         if (row.visibility != View.VISIBLE || ref.height <= 0 || row.height <= 0) return
@@ -3680,32 +3897,73 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 导入并启用选中的曲库文件（复制到应用统一管理目录，校验后切换）。 */
-    private fun useDuojuCatalogFile(file: File) {
+    // ─────────────────── 曲库管理 / 更换（弹窗式，随时可进） ───────────────────
+
+    /** 统一的曲库管理入口：显示当前持久化选择、历史曲库与全部更换操作。 */
+    private fun showCatalogManager() {
+        if (isFinishing || isDestroyed) return
+        CatalogManagerUi.buildManagerDialog(
+            context = this,
+            onSwitch = { path -> useDuojuCatalogFile(File(path), importFirst = false) },
+            onPickFile = { showCatalogFilePicker(duojuBrowseDir) },
+            onScanList = { showCatalogScanList() },
+            onDownloadMuse = { startMuseDbDownload() },
+            onDownloadDuoju = { confirmDuojuDbDownload() },
+            onRescan = { rescanDuojuCatalog() },
+            onReset = { resetDuojuCatalog() },
+        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+    }
+
+    private fun showCatalogFilePicker(dir: String = duojuBrowseDir) {
+        CatalogManagerUi.buildFilePickerDialog(
+            context = this,
+            startDir = dir,
+            onPicked = { file ->
+                duojuBrowseDir = file.parentFile?.absolutePath ?: duojuBrowseDir
+                useDuojuCatalogFile(file, importFirst = true)
+            },
+            onBack = { showCatalogManager() },
+        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+    }
+
+    private fun showCatalogScanList() {
+        CatalogManagerUi.buildScanListDialog(
+            context = this,
+            onPicked = { file -> useDuojuCatalogFile(file, importFirst = false) },
+            onBack = { showCatalogManager() },
+        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+    }
+
+    /** 选择/更换曲库并持久化；importFirst=true 时导入到应用私有目录防止原文件被移动。 */
+    private fun useDuojuCatalogFile(file: File, importFirst: Boolean = true) {
         duojuBrowseDir = file.parentFile?.absolutePath ?: duojuBrowseDir
         busy(true, "正在打开曲库：${file.name}")
         io.execute {
             val result = runCatching {
-                LocalCatalogDb.importDb(file.absolutePath) { msg -> main.post { busy(true, msg) } }
+                if (importFirst) {
+                    LocalCatalogDb.importDb(file.absolutePath) { msg -> main.post { busy(true, msg) } }
+                } else {
+                    LocalCatalogDb.useDbPath(file.absolutePath, "switch")
+                }
             }
             main.post {
                 busy(false, "")
                 result.fold(
                     onSuccess = { summary ->
                         duojuDbMessage = summary
-                        reloadDuojuCatalog(Runnable { toast("曲库就绪") })
+                        reloadDuojuCatalog(Runnable { toast("已切换并保存曲库：${file.name}") })
                     },
                     onFailure = { error ->
                         duojuDbMessage = "打开曲库失败：${error.message}"
                         toast(duojuDbMessage)
-                        showDuojuCatalogBrowser(duojuBrowseDir)
+                        showCatalogFilePicker(duojuBrowseDir)
                     },
                 )
             }
         }
     }
 
-    /** 一键重新扫描并自动启用最新可用曲库。 */
+    /** 一键重新扫描并自动启用最新可用曲库（优先保留已持久化的选择）。 */
     private fun rescanDuojuCatalog() {
         busy(true, "正在扫描曲库...")
         io.execute {
@@ -3719,7 +3977,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     duojuDbMessage = "没扫描到可识别的 song.db，请把 db 放到 Download 或用「选择曲库文件」手动选"
                     toast(duojuDbMessage)
-                    showLibraryMaintenance()
+                    showCatalogManager()
                 }
             }
         }
@@ -3768,7 +4026,6 @@ class MainActivity : AppCompatActivity() {
                     duojuDbMessage = "下载曲库失败：${e.message}"
                     updateCatalogGuide(duojuDbMessage, null, false)
                     toast(duojuDbMessage)
-                    if (currentPage == "维护") showLibraryMaintenance()
                 }
             }
         }
@@ -3777,13 +4034,13 @@ class MainActivity : AppCompatActivity() {
     private fun resetDuojuCatalog() {
         AlertDialog.Builder(this)
             .setTitle("重置曲库")
-            .setMessage("断开多聚本地曲库并恢复官方 Muse 曲库？\n不会删除磁盘上的 db 文件。")
+            .setMessage("断开多聚本地曲库并恢复官方 Muse 曲库？\n不会删除磁盘上的 db 文件与历史选择。")
             .setPositiveButton("重置") { _, _ ->
                 LocalCatalogDb.resetDb()
                 duojuDbMessage = "已重置曲库，恢复官方 Muse 曲库"
                 toast(duojuDbMessage)
                 initializeDatabase()
-                showLibraryMaintenance()
+                showSettingsSection(1, false)
             }
             .setNegativeButton("取消", null)
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
@@ -3818,8 +4075,9 @@ class MainActivity : AppCompatActivity() {
             (screenHeightDp * 0.30f).toInt(),
             if (compact) 118 else 158,
         ).coerceAtLeast(96)
+        val portrait = DeviceProfile.isPhonePortrait(this)
         val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (portrait) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = ContextCompat.getDrawable(context, R.drawable.bg_tuning_dialog)
             setPadding(
@@ -3845,7 +4103,8 @@ class MainActivity : AppCompatActivity() {
         val info = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(if (compact) 14 else 18), 0, 0, 0)
+            if (portrait) setPadding(0, dp(12), 0, 0)
+            else setPadding(dp(if (compact) 14 else 18), 0, 0, 0)
         }
         // 右列固定宽度: 横版布局下避免被压缩导致地址/文案被截断。
         val infoWidth = dp(if (compact) 196 else 240)
@@ -4473,6 +4732,8 @@ class MainActivity : AppCompatActivity() {
                 method == "POST" && path == "/api/v1/player/actions" -> remotePlayerAction(JSONObject(body))
                 method == "POST" && path == "/api/v1/catalog/download" -> remoteCatalogAction(JSONObject(body))
                 method == "POST" && path == "/api/v1/catalog/rescan" -> remoteCatalogRescan()
+                method == "GET" && path == "/api/v1/catalog/files" -> remoteCatalogFiles()
+                method == "POST" && path == "/api/v1/catalog/select" -> remoteCatalogSelect(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/audio" -> remoteAudio(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/equalizer" -> remoteEqualizer(JSONObject(body))
                 path.startsWith("/api/v1/queue/") && method in arrayOf("PATCH", "DELETE") -> {
@@ -4506,8 +4767,47 @@ class MainActivity : AppCompatActivity() {
                 put("status", catalogGuideMessage.ifEmpty { if (library.muse.isAvailable()) "曲库已就绪" else "曲库未初始化" })
                 put("songCount", catalogSongCount)
                 put("engine", catalogEngine)
+                put("selectedName", LocalCatalogDb.recentCatalogs().firstOrNull()?.first.orEmpty())
+                put("selectedPath", LocalCatalogDb.selectedPath())
             })
         }
+    }
+
+    /** 手机端列出可切换的曲库文件（扫描候选 + 历史选择），供「更换曲库」使用。 */
+    private fun remoteCatalogFiles(): LocalRemoteServer.ApiResponse {
+        val active = LocalCatalogDb.activePath()
+        val found = LinkedHashMap<String, File>()
+        runCatching { LocalCatalogDb.scanCandidates() }
+            .getOrDefault(emptyList())
+            .forEach { found[it.absolutePath] = it }
+        LocalCatalogDb.recentCatalogs().forEach { (_, path) ->
+            val f = File(path)
+            if (f.isFile && !found.containsKey(path)) found[path] = f
+        }
+        val list = JSONArray()
+        for (f in found.values) {
+            list.put(JSONObject()
+                .put("name", f.name)
+                .put("path", f.absolutePath)
+                .put("size", f.length())
+                .put("active", f.absolutePath == active))
+        }
+        return remoteOk(JSONObject().put("files", list).put("active", active))
+    }
+
+    /** 手机端选择/更换曲库并持久化；仅允许切换到已扫描或历史记录中的曲库文件。 */
+    private fun remoteCatalogSelect(json: JSONObject): LocalRemoteServer.ApiResponse {
+        val requested = json.optString("path", "").trim()
+        if (requested.isEmpty()) return remoteError(400, "BAD_REQUEST", "缺少曲库路径")
+        val allowed = runCatching { LocalCatalogDb.scanCandidates().map { it.absolutePath } }
+            .getOrDefault(emptyList()).toSet() +
+            LocalCatalogDb.recentCatalogs().map { it.second }.toSet()
+        val canonical = runCatching { File(requested).canonicalPath }.getOrDefault(requested)
+        if (canonical !in allowed) {
+            return remoteError(403, "NOT_ALLOWED", "请选择已扫描或历史记录中的曲库文件")
+        }
+        main.post { useDuojuCatalogFile(File(canonical), importFirst = false) }
+        return remoteOk(JSONObject().put("started", true).put("path", canonical))
     }
 
     /** 手机端触发曲库下载：muse=官方 Muse 曲库，duoju=多聚本地曲库。 */
@@ -9610,6 +9910,12 @@ class MainActivity : AppCompatActivity() {
                     // 手动强制检查更新(绕过 30 天时效; 仅当服务器版本更新时才下载)
                     forceDatabaseSync()
                 },
+                SettingsEntry(
+                    R.drawable.ott_ic_data_upgrade,
+                    "本地曲库管理",
+                    LocalCatalogDb.selectionSummary(),
+                    "选择 / 更换",
+                ) { showCatalogManager() },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB") { showReserveStorageDialog() },
                 SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "当剩余存储空间低于预留空间时，自动删除最久未使用的歌曲", action = {
@@ -9657,6 +9963,7 @@ class MainActivity : AppCompatActivity() {
                         "曲库",
                         "数据库 $count 首  本地已下载 $downloaded 首  ·  ${DatabaseBootstrapper.SYNC_TTL_DAYS} 天同步: $syncText",
                     )
+                    adapter.updateSubtitle("本地曲库管理", LocalCatalogDb.selectionSummary())
                 }
             }
         }

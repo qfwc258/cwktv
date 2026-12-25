@@ -77,15 +77,19 @@ class Song {
 
     fun getDownloadUrl(): String {
         downloadUrl?.takeIf(String::isNotEmpty)?.let { return it }
-        // 多曲库并用模式：按歌曲所属曲库解析，避免跨库编号冲突。
-        CatalogRegistry.resolveByNumber(catalogPath, id)?.takeIf(String::isNotEmpty)?.let {
-            downloadUrl = it
-            return it
+        val cat = catalogPath
+        // 仅当歌曲确实来自本地多聚曲库时才走多聚编号解析；官方 Muse 编号必须走官方通道。
+        if (CatalogRegistry.isLocalCatalog(cat) || (cat.isNullOrEmpty() && CatalogRegistry.isPureLocal())) {
+            CatalogRegistry.resolveByNumber(cat, id)?.takeIf(String::isNotEmpty)?.let {
+                downloadUrl = it
+                return it
+            }
         }
-        SongApiClient.getSongDownloadUrl(filename?.substringBeforeLast('.') ?: id)?.takeIf(String::isNotEmpty)?.let {
-            downloadUrl = it
-            return it
-        }
+        SongApiClient.getSongDownloadUrl(filename?.substringBeforeLast('.') ?: id, "720", false, cat)
+            ?.takeIf(String::isNotEmpty)?.let {
+                downloadUrl = it
+                return it
+            }
         return filename?.takeIf(String::isNotEmpty)
             ?.let { "https://pub.cdn.cherryonline.cn/video/cloud-song/$it" }
             .orEmpty()

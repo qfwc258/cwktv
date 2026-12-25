@@ -190,7 +190,9 @@ object SongOkDownloadManager {
         if (!forceRefresh) {
             song.downloadUrl?.takeIf(String::isNotBlank)?.let { cached -> return cached }
         }
-        return SongApiClient.getSongDownloadUrl(musicNo).orEmpty().also { url ->
+        // 两库并用时按 Song.catalogPath 隔离取址：官方编号走官方 JS 桥，
+        // 本地多聚编号按所属库行内直链/内置解析，避免跨库串歌导致下载失败。
+        return SongApiClient.getSongDownloadUrl(musicNo, "720", false, song.catalogPath).orEmpty().also { url ->
             // 请求源 = 本次点歌实际命中的源(JS 上报); 取不到时留空。
             val srcHost = SongApiClient.lastSongSourceHost()
             if (url.isNotEmpty()) {

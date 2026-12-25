@@ -443,21 +443,56 @@ object CatalogRegistry {
 
     // ────────────────────── 与 MuseDatabase 对齐的查询 API ──────────────────────
 
-    fun getCloudUrl(musicno: String): String? = resolveByNumber(null, musicno)
+    /** 给定路径是否为当前启用的本地多聚曲库（官方 Muse 库返回 false）。 */
+    fun isLocalCatalog(path: String?): Boolean = withRead {
+        !path.isNullOrEmpty() && path != OFFICIAL_PATH && locals.containsKey(path)
+    }
 
-    /** 按所属库解析播放直链；缓存键绑定库路径，避免跨库同编号串歌。 */
+    /** 当前是否仅启用本地多聚曲库（没有官方 Muse 源）。 */
+    fun isPureLocal(): Boolean = withRead {
+        sources.isNotEmpty() && sources.all { it.kind == "local" }
+    }
+
+    /** 当前是否启用了官方 Muse 源。 */
+    fun hasOfficial(): Boolean = withRead { sources.any { it.kind == "official" } }
+
+    /**
+     * MuseDatabase 委托用：仅在纯本地多库模式才把编号交给多聚解析；
+     * 官方库与本地库并用时，官方编号必须走官方通道，不能被误判成多聚编号。
+     */
+    fun getCloudUrl(musicno: String): String? =
+        if (isPureLocal()) resolveByNumber(null, musicno) else officialCloudUrl(musicno)
+
+    /** 官方 Muse 库无 cloud_url 冗余列，下载地址一律由 JS 桥/原生解析器实时获取。 */
+    fun officialCloudUrl(musicno: String): String? = null
+
+    /**
+     * 按所属库解析播放直链；缓存键绑定库路径，避免跨库同编号串歌。
+     * 优先使用该库行内直链，其次该库缓存，最后才按该库路径走内置编号解析。
+     */
     fun resolveByNumber(catalogPath: String?, number: String?): String? {
         val num = number?.trim()?.toLongOrNull() ?: return null
+        if (num < 0) return null
         val locals = withRead { sources.mapNotNull { it.engine as? LocalCatalogDb } }
         if (locals.isEmpty()) return null
         val preferred = if (catalogPath.isNullOrEmpty()) null else
             locals.firstOrNull { it.activePath() == catalogPath }
+        // 官方库与本地库并用且调用方未指明来源库时，不可用官方编号去多聚解析。
+        if (preferred == null && !isPureLocal()) return null
         val candidates = preferred?.let { listOf(it) } ?: locals
         for (db in candidates) {
+            val direct = db.directUrlByNumber(num)
+            if (!direct.isNullOrEmpty()) return direct
             val cached = db.cachedUrl(num, db.activePath())
             if (!cached.isNullOrEmpty()) return cached
         }
-        return LocalCatalogDb.resolveByNumber(num.toString(), preferred?.activePath())
+        for (db in candidates) {
+            val resolved = runCatching {
+                LocalCatalogDb.resolveByNumber(num.toString(), db.activePath())
+            }.getOrNull()
+            if (!resolved.isNullOrEmpty()) return resolved
+        }
+        return null
     }
 
     fun searchSongs(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> =

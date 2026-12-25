@@ -47,8 +47,10 @@ import android.view.View.OnTouchListener
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
+import android.widget.BaseAdapter
 import android.widget.AdapterView.OnItemClickListener
 import android.widget.AdapterView.OnItemLongClickListener
 import android.widget.ArrayAdapter
@@ -140,6 +142,7 @@ import kotlin.toString
 class MainActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val keyboardSearchRunnable = Runnable { performSearch() }
+    private var phoneSearchRunnable = Runnable {}
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
 
@@ -1104,6 +1107,11 @@ class MainActivity : AppCompatActivity() {
     private fun applyResponsiveLayout() {
         val config = resources.configuration
         compactUi = config.screenWidthDp < 1000 || config.screenHeightDp < 600
+        // 手机端不需要二维码扫码点歌：隐藏底栏入口，顶栏搜索始终保留。
+        if (DeviceProfile.isPhone(this)) {
+            findViewById<View?>(R.id.btn_bottom_mobile_order)?.visibility = View.GONE
+            findViewById<View?>(R.id.btn_top_search)?.visibility = View.VISIBLE
+        }
         if (DeviceProfile.isPhonePortrait(this)) {
             applyPhonePortraitLayout()
             return
@@ -1125,7 +1133,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView?>(R.id.top_brand_name)?.apply { textSize = 16f }
         if (widthDp < 760) {
             findViewById<View?>(R.id.top_brand_name)?.visibility = View.GONE
-            findViewById<View?>(R.id.btn_top_search)?.visibility = View.GONE
+            if (!DeviceProfile.isPhone(this)) {
+                findViewById<View?>(R.id.btn_top_search)?.visibility = View.GONE
+            }
         }
         listOf(
             R.id.btn_top_search, R.id.text_top_order_label, R.id.btn_top_vocal,
@@ -1180,7 +1190,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<View?>(R.id.text_logo)?.layoutParams =
             findViewById<View>(R.id.text_logo).layoutParams.apply { width = dp(30); height = dp(30) }
         findViewById<View?>(R.id.top_brand_name)?.visibility = View.GONE
-        findViewById<View?>(R.id.btn_top_search)?.visibility = View.GONE
+        // 手机竖屏用顶栏「搜索」直达系统输入法搜歌，不再需要 TV 虚拟键盘。
+        findViewById<View?>(R.id.btn_top_search)?.visibility = View.VISIBLE
+        findViewById<View?>(R.id.btn_bottom_mobile_order)?.visibility = View.GONE
         listOf(
             R.id.btn_top_order, R.id.btn_top_vocal, R.id.btn_top_next,
             R.id.btn_top_pause, R.id.btn_top_replay, R.id.btn_top_tone,
@@ -1189,8 +1201,11 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = layoutParams.apply { width = dp(46) }
             }
         }
+        findViewById<View?>(R.id.btn_top_search)?.apply {
+            layoutParams = layoutParams.apply { width = dp(58) }
+        }
         listOf(
-            R.id.text_top_order_label, R.id.btn_top_vocal, R.id.btn_top_next,
+            R.id.btn_top_search, R.id.text_top_order_label, R.id.btn_top_vocal, R.id.btn_top_next,
             R.id.btn_top_pause, R.id.btn_top_replay, R.id.btn_top_tone,
         ).forEach { id ->
             findViewById<TextView?>(id)?.apply {
@@ -1667,11 +1682,13 @@ class MainActivity : AppCompatActivity() {
             "本地录音",
             if (recorder == null) "录制演唱音频" else "正在录音",
             View.OnClickListener { v: View? -> showRecordings() })
-        addTile(
-            grid,
-            "手机点歌",
-            remoteUrl(),
-            View.OnClickListener { v: View? -> showMobileRemoteDialog() })
+        if (!DeviceProfile.isPhone(this)) {
+            addTile(
+                grid,
+                "手机点歌",
+                remoteUrl(),
+                View.OnClickListener { v: View? -> showMobileRemoteDialog() })
+        }
         addTile(
             grid,
             "跑马灯",
@@ -2943,7 +2960,7 @@ class MainActivity : AppCompatActivity() {
         // 两侧对称预留相同宽度(保持整行视觉居中), 屏幕放不下时等比收窄每个按钮,
         // 保证 7 个控制项完整可见、整行居中、永不与二维码重叠。
         // 40dp = 行内边距 16 + 6 个按钮间 margin 24。
-        val qrReserve = dp(if (compactUi) 94 else 112)
+        val qrReserve = if (DeviceProfile.isPhone(this)) 0 else dp(if (compactUi) 94 else 112)
         val screenW = fullScreenContainer?.width?.takeIf { it > 0 }
             ?: resources.displayMetrics.widthPixels
         val controlItemW = minOf(
@@ -4042,7 +4059,134 @@ class MainActivity : AppCompatActivity() {
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
     }
 
+    /**
+     * 手机端直接搜歌：调用系统输入法（不再依赖 TV 虚拟键盘），输入歌名/歌手/拼音
+     * 即可列出多库合并结果，点结果直接点播，也可点「全部结果」进入完整搜索页。
+     */
+    private fun showPhoneSearchDialog() {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = "输入歌名 / 歌手 / 拼音"
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+        val results = ArrayList<Song>()
+        val listView = ListView(this).apply {
+            dividerHeight = dp(1)
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = results.size
+            override fun getItem(position: Int): Song = results[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
+                    textSize = 15f
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                }
+                val s = results[position]
+                tv.text = "${s.title.orEmpty()}  -  ${s.singer.orEmpty()}"
+                return tv
+            }
+        }
+        listView.adapter = adapter
+        val emptyHint = TextView(this).apply {
+            text = "暂无匹配歌曲，可点「全部结果」查看完整列表"
+            gravity = Gravity.CENTER
+            setTextColor(Color.GRAY)
+            textSize = 13f
+            visibility = View.GONE
+        }
+        listView.emptyView = emptyHint
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            addView(input, LinearLayout.LayoutParams(-1, dp(44)))
+            addView(listView, LinearLayout.LayoutParams(-1, dp(240)))
+            addView(emptyHint, LinearLayout.LayoutParams(-1, dp(80)))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("搜索点歌")
+            .setView(box)
+            .setPositiveButton("全部结果", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.window?.apply {
+            setLayout(minOf(resources.displayMetrics.widthPixels - dp(32), dp(460)), -2)
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+            )
+        }
+        var searchVersion = 0
+        fun runSearch(query: String) {
+            val version = ++searchVersion
+            io.execute {
+                val found = if (!library.muse.isAvailable()) mutableListOf<Song>()
+                else if (query.isEmpty()) library.muse.hotSongs(0, 30)
+                else library.muse.searchSongs(query, 0, 30)
+                main.post {
+                    if (version != searchVersion || !dialog.isShowing) return@post
+                    results.clear()
+                    results.addAll(found)
+                    adapter.notifyDataSetChanged()
+                }
+            }
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val q = s?.toString()?.trim().orEmpty()
+                main.removeCallbacks(phoneSearchRunnable)
+                phoneSearchRunnable = Runnable { runSearch(q) }
+                main.postDelayed(phoneSearchRunnable, 280L)
+            }
+        })
+        input.setOnEditorActionListener(OnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                    event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                runSearch(input.text.toString().trim())
+                true
+            } else false
+        })
+        listView.onItemClickListener = OnItemClickListener { _, _, position, _ ->
+            val song = results.getOrNull(position) ?: return@OnItemClickListener
+            dialog.dismiss()
+            runCatching { handleSong(song) }
+                .onFailure { toast("点歌失败：${it.message}") }
+        }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val q = input.text.toString().trim()
+                if (q.isEmpty()) {
+                    toast("请输入歌名或歌手")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                showSearchPage()
+                setSearchText(q)
+                performSearch()
+            }
+            input.requestFocus()
+        }
+        dialog.show()
+        runSearch("")
+    }
+
     private fun showMobileRemoteDialog() {
+        // 手机端本身即可直接搜索点歌，无需二维码扫码入口。
+        if (DeviceProfile.isPhone(this)) {
+            showPhoneSearchDialog()
+            return
+        }
         // 自愈:服务没在跑就先尝试启动(可能因网络切换/瞬时问题停止过)。
         if (!remoteServer.isRunning()) startRemoteServer()
         val url = remoteUrl()
@@ -4183,6 +4327,7 @@ class MainActivity : AppCompatActivity() {
         val root = findViewById<FrameLayout?>(R.id.layout_root) ?: return
         mobileQrOverlay?.let { root.removeView(it) }
         mobileQrOverlay = null
+        if (DeviceProfile.isPhone(this)) return
         if (prefs()?.getBoolean(KEY_SHOW_MOBILE_QR, false) != true) return
         val url = remoteUrl()
         if (url.isBlank()) return
@@ -4218,7 +4363,7 @@ class MainActivity : AppCompatActivity() {
         val container = fullScreenContainer ?: return
         fullScreenQrOverlay?.let { container.removeView(it) }
         fullScreenQrOverlay = null
-        if (!isFullScreen) return
+        if (!isFullScreen || DeviceProfile.isPhone(this)) return
         val url = remoteUrl()
         if (url.isBlank()) return
         val qrSize = dp(if (compactUi) 68 else 84)
@@ -4256,6 +4401,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMobileRemoteSettings() {
+        if (DeviceProfile.isPhone(this)) {
+            showPhoneSearchDialog()
+            return
+        }
         val enabled = prefs()?.getBoolean(KEY_SHOW_MOBILE_QR, false) == true
         AlertDialog.Builder(this)
             .setTitle("手机点歌")
@@ -6169,7 +6318,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 var url = song.downloadUrl
                 if (url == null || url.isEmpty()) {
-                    url = getSongDownloadUrl(extractTid(song))
+                    url = getSongDownloadUrl(extractTid(song), "720", false, song.catalogPath)
                     if (url != null) song.downloadUrl = url
                 }
                 if (url == null || url.isEmpty()) {
@@ -8050,7 +8199,9 @@ class MainActivity : AppCompatActivity() {
         fullScreenContainer?.let { TvFocusStyler.suppressFill(it) }
 
         // 设置顶栏按钮事件
-        if (btnTopSearch != null) btnTopSearch!!.setOnClickListener(View.OnClickListener { v: View? -> showQuickSearchPage() })
+        if (btnTopSearch != null) btnTopSearch!!.setOnClickListener(View.OnClickListener { v: View? ->
+            if (DeviceProfile.isPhone(this)) showPhoneSearchDialog() else showQuickSearchPage()
+        })
         if (btnTopOrder != null) btnTopOrder!!.setOnClickListener(View.OnClickListener { v: View? -> showOrderListPage() })
         if (btnTopVocal != null) btnTopVocal!!.setOnClickListener(View.OnClickListener { v: View? -> toggleOriginalVocal() })
         if (btnTopNext != null) btnTopNext!!.setOnClickListener(View.OnClickListener { v: View? -> playNext() })
@@ -8060,13 +8211,17 @@ class MainActivity : AppCompatActivity() {
 
         // 设置底栏按钮事件
         if (btnBottomGuess != null) btnBottomGuess!!.setOnClickListener(View.OnClickListener { v: View? -> showGuessPage() })
-        if (btnBottomMobileOrder != null) btnBottomMobileOrder!!.setOnClickListener(View.OnClickListener { showMobileRemoteDialog() })
+        if (btnBottomMobileOrder != null) btnBottomMobileOrder!!.setOnClickListener(View.OnClickListener {
+            if (DeviceProfile.isPhone(this)) showPhoneSearchDialog() else showMobileRemoteDialog()
+        })
         if (btnBottomSettings != null) btnBottomSettings!!.setOnClickListener(View.OnClickListener { v: View? -> showSettingsPage() })
         if (btnBottomExit != null) btnBottomExit!!.setOnClickListener(View.OnClickListener { v: View? -> showExitDialog() })
 
         // 设置首页4个分类卡片点击事件
         if (homeCardRank != null) homeCardRank!!.setOnClickListener(View.OnClickListener { v: View? -> loadHotSongs() })
-        if (homeCardSong != null) homeCardSong!!.setOnClickListener(View.OnClickListener { v: View? -> showSearchPage() })
+        if (homeCardSong != null) homeCardSong!!.setOnClickListener(View.OnClickListener { v: View? ->
+            if (DeviceProfile.isPhone(this)) showPhoneSearchDialog() else showSearchPage()
+        })
         if (homeCardSinger != null) homeCardSinger!!.setOnClickListener(View.OnClickListener { v: View? -> loadSingers() })
         if (homeCardLocal != null) homeCardLocal!!.setOnClickListener(View.OnClickListener { v: View? -> showLocalPage() })
         if (homeCardRegular != null) homeCardRegular!!.setOnClickListener(View.OnClickListener { v: View? -> loadSangHistory() })
@@ -8280,8 +8435,11 @@ class MainActivity : AppCompatActivity() {
             setBackgroundResource(R.drawable.bg_top_bar)
         }
         textLogo?.visibility = View.VISIBLE
-        topBrandName?.visibility = View.VISIBLE
+        topBrandName?.visibility = if (DeviceProfile.isPhone(this)) View.GONE else View.VISIBLE
         btnTopSearch?.visibility = View.VISIBLE
+        if (DeviceProfile.isPhone(this)) {
+            findViewById<View?>(R.id.btn_bottom_mobile_order)?.visibility = View.GONE
+        }
         // 恢复首页顶栏: 弹性占位放回，控制按钮仍靠右。
         findViewById<View?>(R.id.top_bar_spacer)?.visibility = View.VISIBLE
         findViewById<View?>(R.id.sub_controls_spacer)?.visibility = View.VISIBLE
@@ -8321,8 +8479,10 @@ class MainActivity : AppCompatActivity() {
         }
         // logo/品牌名在子页面同样保留，作为顶栏最左侧的落点。
         textLogo?.visibility = View.VISIBLE
-        topBrandName?.visibility = View.VISIBLE
-        btnTopSearch?.visibility = View.GONE
+        val phone = DeviceProfile.isPhone(this)
+        topBrandName?.visibility = if (phone) View.GONE else View.VISIBLE
+        // 手机端任何页面都能从顶栏直接搜索歌曲；TV 端沿用子页隐藏搜索按钮的逻辑。
+        btnTopSearch?.visibility = if (phone) View.VISIBLE else View.GONE
         // 控制按钮与首页一致靠右贴住 WiFi，弹性占位保留(左侧留给 logo/品牌名)。
         findViewById<View?>(R.id.top_bar_spacer)?.visibility = View.VISIBLE
         // 内容区已经让出顶栏高度，右列顶部那条 48dp 占位就多余了，
@@ -8338,7 +8498,9 @@ class MainActivity : AppCompatActivity() {
         if (breadcrumbCurrent != null) {
             breadcrumbCurrent!!.text = breadcrumb.removePrefix("主页").ifEmpty { " / 首页" }
         }
-        if (keyboardArea != null) keyboardArea!!.setVisibility(View.VISIBLE)
+        if (keyboardArea != null) {
+            keyboardArea!!.visibility = if (DeviceProfile.isPhone(this)) View.GONE else View.VISIBLE
+        }
         rankCategoryGrid?.visibility = View.GONE
         if (tabContainer != null) tabContainer!!.setVisibility(View.VISIBLE)
         if (paginationBar != null) paginationBar!!.setVisibility(View.GONE)
@@ -8951,6 +9113,12 @@ class MainActivity : AppCompatActivity() {
         btnBottomSettings?.nextFocusRightId = R.id.btn_bottom_exit
         btnBottomExit?.nextFocusUpId = R.id.home_poster_container
         btnBottomExit?.nextFocusLeftId = R.id.btn_bottom_settings
+        if (DeviceProfile.isPhone(this)) {
+            // 手机端隐藏了「扫码点歌」，焦点直接跳过该按钮。
+            btnBottomGuess?.nextFocusRightId = R.id.btn_bottom_settings
+            btnBottomSettings?.nextFocusLeftId = R.id.btn_bottom_guess
+            homeCardCategory?.nextFocusDownId = R.id.btn_bottom_settings
+        }
     }
 
     private fun clearHomeFocusTransition() {

@@ -169,6 +169,39 @@ class LocalCatalogDb(private val initialPath: String = "") {
         }
     }
 
+    /**
+     * 按编号从当前库行内直链字段直接读取播放地址（不经过内置编号解析接口）。
+     * 两库并用时，这是最可靠的「按来源库取址」方式，避免编号体系不同导致串歌。
+     */
+    fun directUrlByNumber(num: Long): String? {
+        val sql = "${selectSql()} WHERE n = ? LIMIT 1"
+        val direct = synchronized(this) {
+            val db = database?.takeIf { it.isOpen }
+            if (db == null) null else runCatching {
+                db.rawQuery(sql, arrayOf(num.toString())).use { c ->
+                    var found: String? = null
+                    if (c.moveToFirst()) {
+                        for (i in 6 until c.columnCount) {
+                            val v = str(c, i)
+                            if (v.isEmpty()) continue
+                            found = directUrlFromRow(v, File(dbPath).parentFile)
+                            if (!found.isNullOrEmpty()) break
+                        }
+                    }
+                    found
+                }
+            }.onFailure { Log.w(TAG, "directUrlByNumber failed: $dbPath|$num", it) }.getOrNull()
+        }
+        if (!direct.isNullOrEmpty()) {
+            val key = urlCacheKey(activePath(), num)
+            synchronized(URL_CACHE) {
+                URL_CACHE[key] = direct
+                URL_CACHE_EXP[key] = System.currentTimeMillis() + 600_000L
+            }
+        }
+        return direct
+    }
+
     /** 读取按所属库路径 + 编号解析的播放地址缓存。 */
     fun cachedUrl(num: Long, catalogPath: String? = null): String? {
         val now = System.currentTimeMillis()

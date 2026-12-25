@@ -48,24 +48,35 @@ object SongApiClient {
         musicno?.takeIf(String::isNotBlank)?.let { getSongDownloadUrl(it, "720", false) }
 
     @JvmStatic
-    fun getSongDownloadUrl(musicno: String, resolution: String, h265: Boolean): String? {
+    @JvmOverloads
+    fun getSongDownloadUrl(
+        musicno: String?,
+        resolution: String,
+        h265: Boolean,
+        catalogPath: String? = null,
+    ): String? {
+        val no = musicno?.takeIf(String::isNotBlank) ?: return null
+        val localSource = CatalogRegistry.isLocalCatalog(catalogPath)
+        val pureLocal = !localSource && catalogPath.isNullOrEmpty() && CatalogRegistry.isPureLocal()
         // 主线程同步等待 WebView 回调会死锁；当前播放/下载流程会在 IO 线程调用这里。
         // ⚠️ 主线程**绝不能**走网络路径：原生兜底最多 7 个源 × 8 秒超时，会把 UI 线程
         // 卡死到 ANR（1.4.7 曾把这里改成先 resolveNatively 再回退，属于隐患）。
         // 主线程只做本地的 DB 兜底，网络取址一律留给后台线程。
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (localSource || pureLocal) return fetchFromDb(no, catalogPath)
             Log.w(TAG, "Synchronous request on main thread; using DB fallback only")
-            return fetchFromDb(musicno)
+            return null
         }
-        // 多聚本地曲库模式：按编号走多聚内置解析，不走麦动官方 Muse 源。
-        if (CatalogRegistry.isOpen()) {
-            CatalogRegistry.resolveByNumber(null, musicno)?.takeIf(String::isNotEmpty)?.let { return it }
+        // 本地多聚曲库：按 Song.catalogPath 精准取址；两库并用时绝不把官方编号拿去多聚解析。
+        if (localSource || pureLocal) {
+            CatalogRegistry.resolveByNumber(catalogPath, no)?.takeIf(String::isNotEmpty)?.let { return it }
+            return null
         }
-        val bridge = bridge ?: return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        val bridge = bridge ?: return resolveNatively(no, resolution, h265)
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。
         // （极米 H1S 实测：每次都等满 15 秒，远程日志里每首歌前都有一条「15s 未就绪」。）
         if (bridge.isUnavailable()) {
-            return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+            return resolveNatively(no, resolution, h265)
         }
         // 等待 JS 桥"当前"真正就绪。首次冷启动时隐藏 WebView 的初始化在低性能设备
         // (极米投影等)上可能超过 3 秒；桥热更新重载期间 isReady() 也会短暂为 false。
@@ -83,11 +94,11 @@ object SongApiClient {
             // 并把"不可用"记成持久状态（只上报一次），后续点歌不再等这 15 秒。
             Log.w(TAG, "Bridge not ready after wait, native resolver")
             bridge.markUnavailable("15s 未就绪")
-            return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+            return resolveNatively(no, resolution, h265)
         }
         val result = AtomicReference<String?>()
         val latch = CountDownLatch(1)
-        bridge.getSongUrl(musicno, resolution, h265) { url -> result.set(url); latch.countDown() }
+        bridge.getSongUrl(no, resolution, h265) { url -> result.set(url); latch.countDown() }
         // JS 需要覆盖主/备节点和最多 3 次设备重试；略长于桥内 180 秒总超时。
         try {
             latch.await(185, TimeUnit.SECONDS)
@@ -96,7 +107,7 @@ object SongApiClient {
         }
         // 桥可用但 JS 没取到地址（或超时）时，同样再给原生解析器一次机会，
         // 避免 JS 侧偶发失败直接把第一首歌判死。
-        val url = result.get() ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        val url = result.get() ?: resolveNatively(no, resolution, h265)
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
             Eac19WindowGuard.noteUrlOk()
@@ -113,9 +124,13 @@ object SongApiClient {
             .onFailure { Log.w(TAG, "native resolver failed", it) }
             .getOrNull()
 
-    /** DB cloud_url fallback —— 直接复用已打开的多库注册表，避免每次兜底取址全量重开曲库。 */
-    private fun fetchFromDb(musicno: String): String? = runCatching {
-        if (CatalogRegistry.isOpen()) CatalogRegistry.getCloudUrl(musicno) else null
+    /** 本地库直链兜底 —— 按来源库精准解析；官方库无 cloud_url 冗余列。 */
+    private fun fetchFromDb(musicno: String, catalogPath: String?): String? = runCatching {
+        if (CatalogRegistry.isLocalCatalog(catalogPath) ||
+            (catalogPath.isNullOrEmpty() && CatalogRegistry.isPureLocal())
+        ) {
+            CatalogRegistry.resolveByNumber(catalogPath, musicno)
+        } else null
     }.getOrNull()
 
     /**

@@ -9524,7 +9524,7 @@ class MainActivity : AppCompatActivity() {
             card.isFocusable = true
             card.isFocusableInTouchMode = false
             card.isClickable = true
-            card.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            (card as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             card.nextFocusRightId = card.id
         }
         homeBannerNew?.nextFocusUpId = R.id.btn_top_tone

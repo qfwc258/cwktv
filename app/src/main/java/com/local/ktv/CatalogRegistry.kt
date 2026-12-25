@@ -860,10 +860,10 @@ object CatalogRegistry {
     fun countSongsBySinger(singerId: String): Int = withRead {
         mergedSongs("songsBySinger|$singerId") { src -> src.on(
             { official ->
-                val byId = official.countSongsBySinger(singerId)
-                if (byId > 0) byId else official.countSongsBySingerName(singerId)
+                val byId = official.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
+                if (byId.isNotEmpty()) byId else official.songsBySingerName(singerId, 0, MAX_MERGE_ROWS)
             },
-            { it.countSongsBySingerName(singerId) },
+            { it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
         ) }.size
     }
 
@@ -880,10 +880,11 @@ object CatalogRegistry {
     fun countSearchSongsBySinger(singerId: String, keyword: String?): Int = withRead {
         mergedSongs("searchSongsBySinger|$singerId|$keyword") { src -> src.on(
             { official ->
-                val byId = official.countSearchSongsBySinger(singerId, keyword)
-                if (byId > 0) byId else official.countSearchSongsBySingerName(singerId, keyword)
+                val byId = official.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS)
+                if (byId.isNotEmpty()) byId
+                else official.searchSongsBySingerName(singerId, keyword, 0, MAX_MERGE_ROWS)
             },
-            { it.countSearchSongsBySinger(singerId, keyword) },
+            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
         ) }.size
     }
 

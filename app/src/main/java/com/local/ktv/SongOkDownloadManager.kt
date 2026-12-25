@@ -44,12 +44,7 @@ object SongOkDownloadManager {
     private val manuallyCanceled: MutableSet<String> =
         Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private fun threadFactory(name: String, priority: Int): java.util.concurrent.ThreadFactory =
-        java.util.concurrent.ThreadFactory { runnable ->
-            Thread(runnable, name).apply {
-                isDaemon = true
-                this.priority = priority
-            }
-        }
+        KtvCrashGuard.factory(name, priority)
 
     /** 后台下载线程池：低优先级 + 收敛并发，避免与前台播放/取址争抢盒子 CPU 与磁盘。 */
     private val io: ExecutorService = Executors.newFixedThreadPool(

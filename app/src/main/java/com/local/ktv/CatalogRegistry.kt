@@ -31,7 +31,8 @@ object CatalogRegistry {
     private const val KEY_ITEMS = "items"
     private const val OFFICIAL_PATH = "official://muse"
     private const val OFFICIAL_NAME = "官方 Muse 曲库"
-    private const val MAX_QUERY_CACHE = 24
+    /** LRU 缓存条目上限：电视盒内存紧张，单条最多 2000 首 Song，8 条已是较大占用。 */
+    private const val MAX_QUERY_CACHE = 8
     /**
      * 单库单次合并读取上限。
      *
@@ -217,6 +218,8 @@ object CatalogRegistry {
         }
         sources = built
         cacheEpoch++
+        // 切库/删库后立即释放旧代次的合并结果缓存，避免大对象滞留导致电视盒 OOM。
+        synchronized(cacheLock) { queryCache.clear() }
         sources.isNotEmpty()
     }
 
@@ -229,6 +232,7 @@ object CatalogRegistry {
         localSigs.clear()
         sources = emptyList()
         cacheEpoch++
+        synchronized(cacheLock) { queryCache.clear() }
     }
 
     /** 强制重开并重新统计全部启用曲库（重新扫描/切换后调用）。 */

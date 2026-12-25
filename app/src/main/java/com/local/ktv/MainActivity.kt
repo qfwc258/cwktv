@@ -143,20 +143,13 @@ class MainActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private var phoneSearchRunnable = Runnable {}
-    private val io: ExecutorService = Executors.newFixedThreadPool(4) { runnable ->
-        Thread(runnable, "ktv-main-io").apply {
-            isDaemon = true
-            // 后台下载/曲库扫描期间让位给主线程与播放器解码线程，减少播放卡顿。
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
-    private val stateIo: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ktv-state-io").apply {
-            isDaemon = true
-            // 状态落盘是纯后台事务，让位给主线程(遥控响应)与播放器解码线程。
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
+    private val io: ExecutorService = Executors.newFixedThreadPool(
+        4,
+        KtvCrashGuard.factory("ktv-main-io", Thread.NORM_PRIORITY - 1),
+    )
+    private val stateIo: ExecutorService = Executors.newSingleThreadExecutor(
+        KtvCrashGuard.factory("ktv-state-io", Thread.NORM_PRIORITY - 1),
+    )
 
     /**
      * 「切歌 → 公放」专用单线程执行器。
@@ -165,9 +158,9 @@ class MainActivity : AppCompatActivity() {
      * 几十秒的长任务也在里面。极米 H1S 上并发点几首歌就能把池占满，切歌任务于是一直排队 ——
      * 旧歌播完后彻底没声、按什么都没反应（用户报的"老设备卡死"，新设备因下载快而看不出来）。
      */
-    private val randomPlayExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ktv-random-play").apply { isDaemon = true }
-    }
+    private val randomPlayExecutor: ExecutorService = Executors.newSingleThreadExecutor(
+        KtvCrashGuard.factory("ktv-random-play"),
+    )
 
     /**
      * 公放候选缓存（本机可播放歌曲）：启动时后台预热一次，下载完成后增量更新。
@@ -2504,8 +2497,8 @@ class MainActivity : AppCompatActivity() {
         onDismiss: (() -> Unit)? = null,
     ): AlertDialog {
         val sourcePage = currentPage
-        val sourceView = this@MainActivity.window.decorView.findFocus()
-        val sourceFocus = captureFocusBookmark(sourceView)
+        val sourceView = runCatching { window.decorView.findFocus() }.getOrNull()
+        val sourceFocus = runCatching { captureFocusBookmark(sourceView) }.getOrDefault(null)
         setOnShowListener {
             listView?.apply {
                 setSelector(R.drawable.bg_tv_dialog_choice_focus)
@@ -2529,13 +2522,19 @@ class MainActivity : AppCompatActivity() {
                     it.invalidate()
                 }
             }
-            afterShow?.invoke()
+            runCatching { afterShow?.invoke() }
+                .onFailure { Log.w(TAG, "dialog afterShow failed", it) }
         }
         setOnDismissListener {
-            if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
-            onDismiss?.invoke()
+            runCatching {
+                if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
+            }
+            runCatching { onDismiss?.invoke() }
         }
-        show()
+        // Activity 销毁后展示弹窗会抛 WindowManager$BadTokenException 直接闪退，
+        // 异步回调（下载完成、更新检查、曲库切换）必须在此统一兜底。
+        if (isFinishing || isDestroyed) return this
+        runCatching { show() }.onFailure { Log.w(TAG, "showForTv failed", it) }
         return this
     }
 
@@ -2606,10 +2605,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun AlertDialog.restoreSourceFocusOnDismiss(): AlertDialog {
         val sourcePage = currentPage
-        val sourceView = this@MainActivity.window.decorView.findFocus()
-        val sourceFocus = captureFocusBookmark(sourceView)
+        val sourceView = runCatching { window.decorView.findFocus() }.getOrNull()
+        val sourceFocus = runCatching { captureFocusBookmark(sourceView) }.getOrDefault(null)
         setOnDismissListener {
-            if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
+            runCatching {
+                if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
+            }
         }
         return this
     }
@@ -3820,7 +3821,7 @@ class MainActivity : AppCompatActivity() {
                 View.OnClickListener { v: View? ->
                     openTool(
                         (v as TextView).getText().toString().split("\n".toRegex())
-                            .dropLastWhile { it.isEmpty() }.toTypedArray()[0])
+                            .firstOrNull().orEmpty())
                 })
         }
         right.addView(sectionTitle("本地 APK / 升级包"))
@@ -5368,7 +5369,7 @@ class MainActivity : AppCompatActivity() {
             remoteSongCache[remoteSongId(song)] = song
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         val payload = JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("type", type).put("hasMore", hasMore)
         remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
@@ -5393,7 +5394,7 @@ class MainActivity : AppCompatActivity() {
             remoteSongCache[remoteSongId(song)] = song
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasPrevious", page > 1).put("hasMore", hasMore)
     }
@@ -5453,7 +5454,7 @@ class MainActivity : AppCompatActivity() {
             remoteSongCache[remoteSongId(song)] = song
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasMore", hasMore).put("playlistId", playlistId)
     }
@@ -5769,7 +5770,7 @@ class MainActivity : AppCompatActivity() {
                 if (mode == lightMode) "当前模式" else "切换灯效",
                 View.OnClickListener { v: View? ->
                     lightMode = (v as TextView).getText().toString().split("\n".toRegex())
-                        .dropLastWhile { it.isEmpty() }.toTypedArray()[0]
+                        .firstOrNull().orEmpty()
                     if ("热舞" == lightMode) atmosphere = "派对"
                     if ("柔和" == lightMode) atmosphere = "柔和"
                     saveState()
@@ -6446,7 +6447,7 @@ class MainActivity : AppCompatActivity() {
                     if (accompanyFile.exists()) accompanyFile.getAbsolutePath() else ""
                 local.lyricPath = if (lyricFile.exists()) lyricFile.getAbsolutePath() else ""
                 main.post(Runnable {
-                    orderQueue!!.add(local)
+                    orderQueue?.add(local)
                     saveState()
                     refreshLibrary(null)
                     busy(false, "下载完成并已加入已点：" + local.title)
@@ -7162,9 +7163,10 @@ class MainActivity : AppCompatActivity() {
         }
         saveState()
         renderQueue()
-        if ((!fromCompletion || autoNext) && !orderQueue.isEmpty()) {
-            play(orderQueue!![0])
-        } else if (fromCompletion && autoNext && orderQueue.isEmpty()) {
+        val firstQueued = orderQueue?.firstOrNull()
+        if ((!fromCompletion || autoNext) && firstQueued != null) {
+            play(firstQueued)
+        } else if (fromCompletion && autoNext && orderQueue.isNullOrEmpty()) {
             // 点歌清单播放完毕 → 自动续播本地已下载歌曲
             playRandomLocalSong()
         } else if (!fromCompletion) {
@@ -7243,7 +7245,7 @@ class MainActivity : AppCompatActivity() {
             }
             val allLocalSongs = localSongs.values.toList()
             main.post {
-                if (requestSerial != randomLocalRequestSerial || orderQueue!!.isNotEmpty() || currentSong != null) {
+                if (requestSerial != randomLocalRequestSerial || orderQueue?.isNotEmpty() == true || currentSong != null) {
                     return@post
                 }
                 // 伪随机公放清单：按打乱后的顺序取下一首（一轮内不重复，自动吸纳新增歌曲）。
@@ -9744,8 +9746,8 @@ class MainActivity : AppCompatActivity() {
                 currentCategories.clear()
                 rankPlaylistIds.clear()
                 playlists.forEach { playlist ->
-                    rankPlaylistIds.add(playlist[0].orEmpty())
-                    currentCategories.add(playlist[1].orEmpty())
+                    rankPlaylistIds.add(playlist.getOrNull(0).orEmpty())
+                    currentCategories.add(playlist.getOrNull(1).orEmpty())
                 }
                 // 幻灯片入口可指定首选榜单名(如"新歌榜"); 未命中时沿用默认热歌榜逻辑。
                 val preferred = preferredRankName?.trim().orEmpty()
@@ -11830,7 +11832,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toast(text: String?) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+        if (isFinishing || isDestroyed) return
+        runCatching { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
+            .onFailure { Log.w(TAG, "toast failed", it) }
     }
 
     private fun prefs(): SharedPreferences? {

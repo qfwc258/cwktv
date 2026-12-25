@@ -34,7 +34,9 @@ object CatalogManagerUi {
     private const val TAG_ACTION = "catalog_action_item"
     private const val TAG_NAV = "catalog_nav_item"
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
+    private val io = Executors.newSingleThreadExecutor(
+        KtvCrashGuard.factory("ktv-catalog-ui"),
+    )
 
     /**
      * 弹窗内容滚动容器（TV/遥控适配）：

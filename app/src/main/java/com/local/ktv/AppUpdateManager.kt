@@ -260,15 +260,18 @@ object AppUpdateManager {
      * 系统安装器会自动弹出授权对话框，用户确认后即可继续安装。
      */
     fun install(activity: Activity, apk: File) {
-        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apk)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // 文件被移走、FileProvider 未配置或系统无安装器时直接抛异常会闪退，统一兜底。
+        runCatching {
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
-        }
-        activity.startActivity(intent)
+            activity.startActivity(intent)
+        }.onFailure { Log.e(TAG, "安装更新失败", it) }
     }
 
     /** 把网络异常转换成 TV 端易读的提示。 */

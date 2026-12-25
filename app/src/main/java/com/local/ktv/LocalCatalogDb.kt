@@ -992,7 +992,8 @@ class LocalCatalogDb(private val initialPath: String = "") {
         FINGERPRINT_CACHE[cacheKey]?.let { return it }
         val digest = MessageDigest.getInstance("MD5")
         digest.update(len.toString().toByteArray(StandardCharsets.UTF_8))
-        val sample = ByteArray(1024 * 1024)
+        // 电视盒内存紧张，采样块限制为 256KB（头尾各 256KB + 文件大小，足以区分不同曲库）。
+        val sample = ByteArray(256 * 1024)
         RandomAccessFile(file, "r").use { raf ->
             val head = raf.read(sample)
             if (head > 0) digest.update(sample, 0, head)

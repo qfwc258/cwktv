@@ -39,13 +39,9 @@ class LocalRemoteServer(private val context: Context) {
 
     private var pool = newLowPriorityPool()
 
-    private fun newLowPriorityPool() = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "ktv-remote-http").apply {
-            isDaemon = true
-            // 手机端每秒轮询状态，后台网络线程不得抢占电视端遥控/播放主线程。
-            priority = Thread.NORM_PRIORITY - 2
-        }
-    }
+    private fun newLowPriorityPool() = Executors.newCachedThreadPool(
+        KtvCrashGuard.factory("ktv-remote-http", Thread.NORM_PRIORITY - 2),
+    )
     @Volatile private var running = false
     @Volatile private var boundAddress: String? = null
     @Volatile private var boundPort = -1

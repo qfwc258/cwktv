@@ -22,14 +22,12 @@ import java.util.concurrent.Executors
  */
 object SingerAvatarLoader {
     private const val MAX_DOWNLOAD_BYTES = 8L * 1024L * 1024L
-    private val executor = Executors.newFixedThreadPool(4) { runnable ->
-        Thread(runnable, "ktv-avatar-io").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 2
-        }
-    }
+    private val executor = Executors.newFixedThreadPool(
+        4, KtvCrashGuard.factory("ktv-avatar-io", Thread.NORM_PRIORITY - 2),
+    )
     private val main = Handler(Looper.getMainLooper())
-    private val memory = object : LruCache<String, Bitmap>(32 * 1024) {
+    // 电视盒内存紧张：头像 LRU 从 32MB 收敛到 16MB，降低多曲库并用时的 OOM 风险。
+    private val memory = object : LruCache<String, Bitmap>(16 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
     private val waiting = ConcurrentHashMap<String, CopyOnWriteArrayList<WeakReference<ImageView>>>()
@@ -52,11 +50,13 @@ object SingerAvatarLoader {
         val cacheDir = File(view.context.applicationContext.cacheDir, "singer_avatars").apply { mkdirs() }
         executor.execute {
             val bitmap = runCatching { decode(key, cacheDir) }.getOrNull()
-            if (bitmap != null) memory.put(key, bitmap)
+            if (bitmap != null) runCatching { memory.put(key, bitmap) }
             val targets = waiting.remove(key).orEmpty()
             main.post {
                 if (bitmap != null) targets.forEach { reference ->
-                    reference.get()?.takeIf { it.tag == key }?.setImageBitmap(bitmap)
+                    runCatching {
+                        reference.get()?.takeIf { it.tag == key }?.setImageBitmap(bitmap)
+                    }
                 }
             }
         }

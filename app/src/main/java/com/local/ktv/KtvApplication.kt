@@ -3,9 +3,12 @@ package com.local.ktv
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.Looper
 import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 import com.liulishuo.okdownload.OkDownload
+import java.io.File
+import java.util.concurrent.ThreadFactory
 
 class KtvApplication : Application() {
     /**
@@ -29,7 +32,9 @@ class KtvApplication : Application() {
         super.onCreate()
         instanceRef = this
         enableCompatVectorsForLegacy()
-        OkDownload.setSingletonInstance(OkDownload.Builder(this).build())
+        KtvCrashGuard.install(this)
+        runCatching { OkDownload.setSingletonInstance(OkDownload.Builder(this).build()) }
+            .onFailure { Log.e(TAG, "OkDownload init failed", it) }
         // 后台批量下载与前台播放取址共用电视盒子的网络/CPU/磁盘：
         // 全局并行下载数从默认 5 收敛到 2，避免后台下载把前台播放挤到缓冲卡顿。
         runCatching {
@@ -75,5 +80,58 @@ class KtvApplication : Application() {
 
         @JvmStatic
         fun getInstance(): KtvApplication = instanceRef
+    }
+}
+
+/**
+ * 全局崩溃兜底与后台线程异常隔离。
+ *
+ * 电视盒上最常见的「闪退」其实来自后台线程池里一个未捕获的 RuntimeException ——
+ * Java 线程未捕获异常会直接终止整个进程。这里为后台线程提供独立异常处理器（记录堆栈但不杀进程），
+ * 主线程异常仍交还系统默认处理器，同时把所有崩溃堆栈落盘到 cacheDir/crash/last_crash.txt，
+ * 便于在无 logcat 的设备上定位真实原因。
+ */
+object KtvCrashGuard {
+    private const val TAG = "KtvCrashGuard"
+
+    fun install(context: Context) {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            record(thread.name, error, context)
+            if (Looper.getMainLooper().thread == thread) {
+                if (previous != null) previous.uncaughtException(thread, error)
+                else {
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                    kotlin.system.exitProcess(10)
+                }
+            }
+            // 后台线程异常仅记录，不终止进程，避免单点任务失败导致整机闪退。
+        }
+    }
+
+    /** 统一线程池工厂：低优先级、守护线程、异常隔离不杀进程。 */
+    fun factory(name: String, priority: Int = Thread.NORM_PRIORITY - 1): ThreadFactory =
+        ThreadFactory { runnable ->
+            Thread(runnable, name).apply {
+                isDaemon = true
+                this.priority = priority
+                setUncaughtExceptionHandler { thread, error -> record(thread.name, error) }
+            }
+        }
+
+    private fun record(threadName: String, error: Throwable, context: Context? = null) {
+        val text = buildString {
+            append("time=").append(System.currentTimeMillis())
+            append(" thread=").append(threadName)
+            append(" pid=").append(android.os.Process.myPid()).append('\n')
+            append(Log.getStackTraceString(error))
+        }
+        Log.e(TAG, "UNCAUGHT on $threadName: ${error.message}", error)
+        runCatching {
+            val dir = File((context ?: KtvApplication.getInstance()).cacheDir, "crash")
+            dir.mkdirs()
+            File(dir, "last_crash.txt").writeText(text.take(64 * 1024))
+        }
+        runCatching { MiliLog.warn("CRASH $threadName: ${error.javaClass.simpleName}: ${error.message}") }
     }
 }

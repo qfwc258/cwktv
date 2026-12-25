@@ -741,22 +741,41 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
     }
 
     /**
+     * 官方 Muse 曲库 singers 表固定列（已从正式 67 万首曲库 schema 核实）：
+     * name / name_cap(首字母) / name_full(全拼) / name_trim。
+     * MuseDatabase 只对接官方 Muse 库（本地多聚库走 LocalCatalogDb），因此这 4 列无条件可靠。
+     * 核心列不再完全依赖 PRAGMA 探测：一旦探测因只读库/游标异常/ROM 差异返回空集，
+     * 旧实现会让 singerKeywordCondition 拼出 "1=0"，导致电视端歌星页、搜索点歌弹窗
+     * 与手机端歌手搜索三条路径同时恒为空（用户表现为「两端都搜不到歌手」）。
+     */
+    private val OFFICIAL_SINGER_COLUMNS = setOf("name", "name_cap", "name_full", "name_trim")
+
+    /**
      * 歌星检索条件：按 singers 表实际存在的列动态拼装。
-     *
      * 历史上这里直接复用 songs 表的 [textKeywordCondition]，一旦 singers 表缺少
      * name_cap / name_full / name_trim 中任一列，SQLite 抛 "no such column" 后被
      * rows()/count() 吞掉，表现为「歌星搜索完全搜不出结果」。
-     * 现在先探测实际列，缺列时优雅回退到 name，GLOB 大小写双试兼顾拼音列大小写差异。
+     * 现在先探测实际列（探测失败回退官方固定列），缺列时优雅回退到 name，
+     * GLOB 大小写双试兼顾拼音列大小写差异，且绝不返回 "1=0"。
      */
+
     private fun singerColumns(): Set<String> {
         singerColumnsCache?.let { return it }
-        val cols = runCatching {
+        val probed = runCatching {
             database?.rawQuery("PRAGMA table_info(singers)", null)?.use { c ->
                 val out = HashSet<String>()
                 while (c.moveToNext()) out.add(c.getString(1).lowercase(Locale.ROOT))
                 out
             }
-        }.getOrNull() ?: emptySet()
+        }.getOrNull().orEmpty()
+        // 探测成功则用真实列（避免给裁剪版库引入不存在的列导致 SQL 报错）；
+        // 探测为空才回退官方固定 4 列，消除 1=0 恒空隐患。
+        val cols = if (probed.contains("name") || probed.contains("name_cap")) {
+            probed
+        } else {
+            Log.w(TAG, "PRAGMA table_info(singers) 未返回名称列，回退官方固定列以恢复歌手搜索")
+            probed + OFFICIAL_SINGER_COLUMNS
+        }
         singerColumnsCache = cols
         return cols
     }
@@ -796,7 +815,13 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
                 clauses += "${tableAlias}name LIKE ?"
             }
         }
-        return if (clauses.isEmpty()) "1=0" else clauses.joinToString(" OR ", "(", ")")
+        // 绝不返回 "1=0"：即使列探测全部落空，也用 name 列包含匹配兜底，
+        // 保证歌手检索在任何情况下都不会恒为空。
+        if (clauses.isEmpty()) {
+            args += "%$query%"
+            return "(${tableAlias}name LIKE ?)"
+        }
+        return clauses.joinToString(" OR ", "(", ")")
     }
 
     private fun readCdnPath(): String {

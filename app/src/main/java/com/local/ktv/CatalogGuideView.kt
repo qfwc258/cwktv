@@ -90,12 +90,12 @@ class CatalogGuideView(
             text = "收起 ×"
             setTextColor(Color.rgb(205, 188, 224))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(8), dp(4), dp(4), dp(4))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             isClickable = true
             isFocusable = true
             setOnClickListener { actions.onDismiss() }
+            TvFocusStyler.installAction(this)
         }
-        TvFocusStyler.suppressFill(dismissButton)
         header.addView(dismissButton, LinearLayout.LayoutParams(-2, -2))
         card.addView(header, LinearLayout.LayoutParams(-1, -2))
 
@@ -162,11 +162,28 @@ class CatalogGuideView(
                 setColor(if (primary) Color.rgb(255, 204, 92) else Color.rgb(74, 46, 106))
                 setStroke(dp(1), if (primary) Color.rgb(255, 204, 92) else Color.rgb(128, 92, 166))
             }
+            // 遥控焦点必须有可见反馈，否则「聚焦了也看不出来」。
+            TvFocusStyler.installAction(this)
             setOnClickListener { onClick() }
         }
 
+    /**
+     * 把遥控焦点放到卡内第一个可用按钮（下载中优先「取消当前下载」）。
+     * 返回是否成功拿到焦点；窗口还没获焦时调用方会稍后重试。
+     */
+    fun focusDefault(): Boolean {
+        val order = listOf(btnCancel, btnMuse, btnDuoju, btnPick, btnRescan, dismissButton)
+        for (v in order) {
+            if (v.visibility == View.VISIBLE && v.isEnabled && v.isFocusable) {
+                if (v.requestFocus() || v.requestFocusFromTouch()) return true
+            }
+        }
+        return false
+    }
+
     /** 更新状态；进度为空表示隐藏进度条。 */
     fun update(message: String, progress: Int?, downloading: Boolean) {
+        val focusedBefore = findFocus()
         if (message != lastStatus) {
             lastStatus = message
             statusText.text = message
@@ -188,6 +205,15 @@ class CatalogGuideView(
         btnMuse.text = if (downloading) "下载中…" else if (compact) "官方曲库" else "下载官方曲库"
         btnDuoju.text = if (downloading) "下载中…" else if (compact) "多聚曲库" else "下载多聚曲库"
         btnCancel.visibility = if (downloading) View.VISIBLE else View.GONE
+        // 当前焦点所在的按钮被禁用/隐藏（例如开始下载、下载结束取消按钮收起）时，
+        // 焦点会被系统清空 → 在卡内补一个可用目标，遥控器焦点不会悬空。
+        val focusedNow = findFocus()
+        val lost = focusedBefore != null && (focusedNow == null
+            || focusedNow.visibility != View.VISIBLE || !focusedNow.isEnabled)
+        if (lost) {
+            focusedNow?.clearFocus()
+            post { if (visibility == View.VISIBLE && findFocus() == null) focusDefault() }
+        }
     }
 
     private fun dp(value: Int): Int =

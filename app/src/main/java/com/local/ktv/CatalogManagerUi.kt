@@ -9,6 +9,8 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -29,8 +31,64 @@ object CatalogManagerUi {
     private val TEXT = Color.rgb(240, 232, 250)
     private val DIM = Color.rgb(180, 165, 200)
     private val RED = Color.rgb(255, 140, 140)
+    private const val TAG_ACTION = "catalog_action_item"
+    private const val TAG_NAV = "catalog_nav_item"
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+
+    /**
+     * 弹窗内容滚动容器（TV/遥控适配）：
+     * - 自身不可聚焦，避免方向键焦点被 ScrollView 抢走、内部操作项选不中；
+     * - 高度上限为屏幕 84%，内容过高时在弹窗内滚动，不会被顶出屏幕。
+     */
+    private fun cappedScroll(context: Context): ScrollView =
+        object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxH = (resources.displayMetrics.heightPixels * 0.84f).toInt()
+                    .coerceAtLeast(dp(context, 160))
+                super.onMeasure(
+                    widthMeasureSpec,
+                    View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST),
+                )
+            }
+        }.apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+
+    /**
+     * 弹窗打开后把遥控焦点移到第一个可操作项（否则默认落在底部「关闭」按钮，
+     * 且 ScrollView 内部项没有焦点高亮，看起来像「遥控无法聚焦」）。
+     */
+    fun focusFirstAction(dialog: AlertDialog): Boolean {
+        val root = dialog.window?.decorView ?: return false
+        return focusFirstIn(root)
+    }
+
+    private fun focusFirstIn(root: View): Boolean {
+        val target = findFirstByTag(root, TAG_ACTION)
+            ?: findFirstByTag(root, TAG_NAV)
+            ?: return false
+        if (target.requestFocus() || target.requestFocusFromTouch()) return true
+        root.post {
+            val again = findFirstByTag(root, TAG_ACTION) ?: findFirstByTag(root, TAG_NAV)
+            again?.requestFocus()
+        }
+        return false
+    }
+
+    private fun findFirstByTag(view: View, tag: Any): View? {
+        if (view.tag == tag && view.visibility == View.VISIBLE && view.isEnabled && view.isFocusable) {
+            return view
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findFirstByTag(view.getChildAt(i), tag)?.let { return it }
+            }
+        }
+        return null
+    }
 
     fun buildManagerDialog(
         context: Context,
@@ -46,7 +104,7 @@ object CatalogManagerUi {
         onReset: () -> Unit,
         downloading: Boolean,
     ): AlertDialog {
-        val scroll = ScrollView(context)
+        val scroll = cappedScroll(context)
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(context, 18), dp(context, 14), dp(context, 18), dp(context, 10))
@@ -65,16 +123,18 @@ object CatalogManagerUi {
         box.addView(catalogsHolder)
 
         box.addView(title(context, "曲库操作", 14f))
+        // 操作项始终可点：真正的互斥由各处理器里的 catalogBusy()/beginCatalogSwitch() 校验并弹提示，
+        // 避免弹窗打开时恰逢下载中、按钮被一次性禁用后永远点不了。
         box.addView(action(context, "选择曲库文件（.db / .sqlite，添加并启用）") { dialogRef?.dismiss(); onAdd() })
         box.addView(action(context, "从系统文件管理器选择（SAF，免存储权限）") { dialogRef?.dismiss(); onSafPick() })
         box.addView(action(context, "扫描结果列表（添加其他曲库）") { dialogRef?.dismiss(); onScanList() })
-        box.addView(action(context, "下载官方曲库（Muse）", enabled = !downloading) { dialogRef?.dismiss(); onDownloadMuse() })
-        box.addView(action(context, "下载多聚曲库", enabled = !downloading) { dialogRef?.dismiss(); onDownloadDuoju() })
+        box.addView(action(context, "下载官方曲库（Muse）") { dialogRef?.dismiss(); onDownloadMuse() })
+        box.addView(action(context, "下载多聚曲库") { dialogRef?.dismiss(); onDownloadDuoju() })
         if (downloading) {
             box.addView(action(context, "取消当前下载", color = RED) { dialogRef?.dismiss(); onCancelDownload() })
         }
-        box.addView(action(context, "重新扫描曲库", enabled = !downloading) { dialogRef?.dismiss(); onRescan() })
-        box.addView(action(context, "重置为仅官方 Muse 曲库", enabled = !downloading) { dialogRef?.dismiss(); onReset() })
+        box.addView(action(context, "重新扫描曲库") { dialogRef?.dismiss(); onRescan() })
+        box.addView(action(context, "重置为仅官方 Muse 曲库") { dialogRef?.dismiss(); onReset() })
 
         dialogRef = AlertDialog.Builder(context)
             .setTitle("本地曲库管理")
@@ -126,7 +186,7 @@ object CatalogManagerUi {
         onPicked: (File) -> Unit,
         onBack: () -> Unit,
     ): AlertDialog {
-        val scroll = ScrollView(context)
+        val scroll = cappedScroll(context)
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 8))
@@ -146,12 +206,12 @@ object CatalogManagerUi {
             box.addView(pathText)
             val parent = dir.parentFile
             if (parent != null && parent.isDirectory) {
-                box.addView(action(context, "⬆ 上一级  ${parent.name}") {
+                box.addView(action(context, "⬆ 上一级  ${parent.name}", tag = TAG_NAV) {
                     dir = parent
                     loader()
                 })
             }
-            box.addView(action(context, "↩ 返回曲库管理") {
+            box.addView(action(context, "↩ 返回曲库管理", tag = TAG_NAV) {
                 dialogRef?.dismiss()
                 onBack()
             })
@@ -177,6 +237,10 @@ object CatalogManagerUi {
                         onPicked(f)
                     }
                 })
+            }
+            // 进入子目录后内容被整体重建，原焦点已随旧视图移除 —— 把焦点落到首个条目上。
+            if (dialogRef?.isShowing == true) {
+                box.post { if (dialogRef?.isShowing == true) focusFirstIn(box) }
             }
         }
 
@@ -208,7 +272,7 @@ object CatalogManagerUi {
         onPicked: (File) -> Unit,
         onBack: () -> Unit,
     ): AlertDialog {
-        val scroll = ScrollView(context)
+        val scroll = cappedScroll(context)
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 8))
@@ -216,7 +280,7 @@ object CatalogManagerUi {
         scroll.addView(box)
         box.addView(title(context, "可用曲库列表", 15f))
         var dialogRef: AlertDialog? = null
-        box.addView(action(context, "↩ 返回曲库管理") {
+        box.addView(action(context, "↩ 返回曲库管理", tag = TAG_NAV) {
             dialogRef?.dismiss()
             onBack()
         })
@@ -245,6 +309,12 @@ object CatalogManagerUi {
                             onPicked(f)
                         },
                     )
+                }
+                box.post {
+                    if (dialogRef?.isShowing == true) {
+                        // 列表异步填充后把焦点放到首个曲库上；无结果时退回「返回曲库管理」。
+                        focusFirstIn(box)
+                    }
                 }
             }
         }
@@ -277,9 +347,11 @@ object CatalogManagerUi {
         highlight: Boolean = false,
         enabled: Boolean = true,
         color: Int = if (highlight) GOLD else TEXT,
+        tag: Any = TAG_ACTION,
         onClick: () -> Unit,
     ): TextView = TextView(context).apply {
         this.text = text
+        this.tag = tag
         setTextColor(if (enabled) color else DIM)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -293,7 +365,8 @@ object CatalogManagerUi {
         setOnClickListener { onClick() }
         isClickable = enabled
         isFocusable = enabled
-        TvFocusStyler.suppressFill(this)
+        // 使用全应用统一的遥控焦点填充（红→橙渐变），聚焦状态清晰可见。
+        TvFocusStyler.installAction(this)
     }
 
     private fun dp(context: Context, value: Int): Int =

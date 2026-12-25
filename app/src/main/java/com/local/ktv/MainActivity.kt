@@ -400,7 +400,12 @@ class MainActivity : AppCompatActivity() {
     private var catalogGuideDismissed = false
     @Volatile private var catalogGuideMessage = ""
     @Volatile private var catalogGuideProgress: Int? = null
+    /** 仅表示「用户主动触发的官方 Muse 下载」互斥，不再被界面进度回调写入。 */
     @Volatile private var catalogGuideDownloading = false
+    /** 引导卡界面是否处于下载/处理中（仅用于按钮禁用、进度显示，不参与互斥闸门）。 */
+    @Volatile private var catalogGuideUiBusy = false
+    /** 引导卡首次显示后待把遥控焦点移入卡片。 */
+    private var catalogGuideNeedsFocus = false
     @Volatile private var catalogSongCount = 0
     @Volatile private var catalogEngine = "未初始化"
 
@@ -749,7 +754,10 @@ class MainActivity : AppCompatActivity() {
 
     /** 后台静默同步官方 Muse 曲库；仅在确实有更新时才下载，不弹全屏遮罩。 */
     private fun endMuseDownload() {
-        synchronized(catalogLock) { catalogGuideDownloading = false }
+        synchronized(catalogLock) {
+            catalogGuideDownloading = false
+            if (!duojuDbDownloading) catalogGuideUiBusy = false
+        }
     }
 
     /** 后台静默同步官方 Muse 曲库；仅在确实有更新时才下载，不弹全屏遮罩。 */
@@ -792,6 +800,9 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 endCatalogSwitch()
+                // 后台同步的进度回调会把界面置为「处理中」，结束必须复位，
+                // 否则 catalogBusy() 会被误判、其它曲库下载全部被挡住。
+                if (!catalogGuideDownloading && !duojuDbDownloading) catalogGuideUiBusy = false
             }
         }
     }
@@ -837,11 +848,12 @@ class MainActivity : AppCompatActivity() {
                     endMuseDownload()
                     onCatalogReady(count, "官方曲库已就绪：$count 首")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 main.post {
                     endMuseDownload()
-                    updateCatalogGuide("官方曲库下载失败：${e.message}", null, false)
-                    toast("曲库下载失败：${e.message}")
+                    updateCatalogGuide("官方曲库下载失败：$msg", null, false)
+                    toast("曲库下载失败：$msg")
                 }
             }
         }
@@ -876,11 +888,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showCatalogGuide(force: Boolean = false) {
         if (isFinishing || isDestroyed) return
-        if (library.muse.isAvailable() && !catalogGuideDownloading && !duojuDbDownloading) {
+        val userDownloading = catalogGuideDownloading || duojuDbDownloading
+        if (library.muse.isAvailable() && !userDownloading) {
             hideCatalogGuide()
             return
         }
-        if (catalogGuideDismissed && !force && !catalogGuideDownloading && !duojuDbDownloading) {
+        if (catalogGuideDismissed && !force && !userDownloading) {
             hideCatalogGuide()
             return
         }
@@ -899,19 +912,49 @@ class MainActivity : AppCompatActivity() {
         if (guide.parent == null) {
             root.addView(guide, FrameLayout.LayoutParams(-1, -1))
         }
-        if (guide.visibility != View.VISIBLE) guide.visibility = View.VISIBLE
+        val wasVisible = guide.visibility == View.VISIBLE
+        if (!wasVisible) {
+            guide.visibility = View.VISIBLE
+            catalogGuideNeedsFocus = true
+        }
         guide.bringToFront()
-        guide.update(catalogGuideMessage, catalogGuideProgress, catalogGuideDownloading)
+        guide.update(
+            catalogGuideMessage,
+            catalogGuideProgress,
+            catalogGuideUiBusy || catalogGuideDownloading || duojuDbDownloading,
+        )
+        if (!wasVisible) guide.post { requestCatalogGuideFocus() }
+    }
+
+    /** 把遥控焦点移入曲库引导卡；窗口尚未获得焦点时保留标记，等 onWindowFocusChanged 重试。 */
+    private fun requestCatalogGuideFocus() {
+        if (!catalogGuideNeedsFocus) return
+        val guide = catalogGuide ?: return
+        if (guide.visibility != View.VISIBLE || isFinishing || isDestroyed) return
+        if (guide.focusDefault()) catalogGuideNeedsFocus = false
     }
 
     private fun hideCatalogGuide() {
-        catalogGuide?.visibility = View.GONE
+        val guide = catalogGuide ?: return
+        val hadFocus = guide.findFocus() != null
+        guide.visibility = View.GONE
+        catalogGuideNeedsFocus = false
+        if (hadFocus) restoreFocusAfterGuide()
+    }
+
+    /** 引导卡隐藏后把焦点还给主界面，避免遥控器焦点悬空。 */
+    private fun restoreFocusAfterGuide() {
+        val candidates = intArrayOf(R.id.btn_top_search, R.id.btn_bottom_settings, R.id.btn_bottom_exit)
+        for (id in candidates) {
+            val v = findViewById<View>(id) ?: continue
+            if (v.visibility == View.VISIBLE && v.isEnabled && v.isFocusable && v.requestFocus()) return
+        }
     }
 
     private fun updateCatalogGuide(message: String, progress: Int?, downloading: Boolean) {
         catalogGuideMessage = message
         catalogGuideProgress = progress
-        catalogGuideDownloading = downloading
+        catalogGuideUiBusy = downloading
         if (downloading) catalogGuideDismissed = false
         main.post { showCatalogGuide(force = downloading) }
     }
@@ -3848,7 +3891,7 @@ class MainActivity : AppCompatActivity() {
     /** 统一的曲库管理入口：多库勾选并用、添加/移除、下载、重扫与重置。 */
     private fun showCatalogManager() {
         if (isFinishing || isDestroyed) return
-        CatalogManagerUi.buildManagerDialog(
+        val dialog = CatalogManagerUi.buildManagerDialog(
             context = this,
             onToggle = { path, enabled -> toggleCatalog(path, enabled) },
             onAdd = { showCatalogFilePicker(duojuBrowseDir) },
@@ -3861,7 +3904,9 @@ class MainActivity : AppCompatActivity() {
             onRescan = { rescanDuojuCatalog() },
             onReset = { resetDuojuCatalog() },
             downloading = catalogBusy(),
-        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+        )
+        // 遥控器打开弹窗后默认落在底部「关闭」按钮上；把初始焦点移入曲库操作项。
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) { CatalogManagerUi.focusFirstAction(dialog) }
     }
 
     /** 勾选/取消勾选某个曲库；多个同时启用时跨库合并检索。 */
@@ -3909,7 +3954,7 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
-        CatalogManagerUi.buildFilePickerDialog(
+        val dialog = CatalogManagerUi.buildFilePickerDialog(
             context = this,
             startDir = dir,
             onPicked = { file ->
@@ -3917,15 +3962,17 @@ class MainActivity : AppCompatActivity() {
                 useDuojuCatalogFile(file, importFirst = true)
             },
             onBack = { showCatalogManager() },
-        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+        )
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) { CatalogManagerUi.focusFirstAction(dialog) }
     }
 
     private fun showCatalogScanList() {
-        CatalogManagerUi.buildScanListDialog(
+        val dialog = CatalogManagerUi.buildScanListDialog(
             context = this,
             onPicked = { file -> useDuojuCatalogFile(file, importFirst = false) },
             onBack = { showCatalogManager() },
-        ).showForTv(DialogInterface.BUTTON_NEGATIVE)
+        )
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) { CatalogManagerUi.focusFirstAction(dialog) }
     }
 
     /** 添加并启用曲库并持久化；importFirst=true 时导入到应用私有目录防止原文件被移动。 */
@@ -4007,7 +4054,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDuojuDbDownload() {
-        if (!beginCatalogSwitch()) return
+        if (!beginCatalogSwitch()) {
+            toast("曲库操作进行中，请稍候")
+            return
+        }
         duojuDbDownloading = true
         endCatalogSwitch() // 下载自身由 duojuDbDownloading 互斥，释放 switch 闸门避免 self-block
         updateDuojuDbMessage("检查在线曲库版本…")
@@ -4023,13 +4073,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 main.post {
                     duojuDbDownloading = false
+                    if (!catalogGuideDownloading) catalogGuideUiBusy = false
                     duojuDbMessage = "下载完成：$summary"
                     reloadDuojuCatalog(Runnable { toast("曲库下载完成：$summary") })
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 main.post {
                     duojuDbDownloading = false
-                    duojuDbMessage = "下载曲库失败：${e.message}"
+                    catalogGuideUiBusy = false
+                    duojuDbMessage = "下载曲库失败：$msg"
                     updateCatalogGuide(duojuDbMessage, null, false)
                     toast(duojuDbMessage)
                 }
@@ -11682,7 +11735,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) window.decorView.post { prepareTvFocusableTree(window.decorView) }
+        if (hasFocus) window.decorView.post {
+            prepareTvFocusableTree(window.decorView)
+            if (catalogGuideNeedsFocus) {
+                requestCatalogGuideFocus()
+            } else if (window.decorView.findFocus() == null) {
+                // 弹窗/引导关闭后焦点可能悬空：优先落回可见的曲库引导卡，否则回到主界面入口。
+                val guide = catalogGuide
+                if (guide != null && guide.visibility == View.VISIBLE) guide.focusDefault()
+                if (window.decorView.findFocus() == null) restoreFocusAfterGuide()
+            }
+        }
     }
 
     private fun navigateBack() {

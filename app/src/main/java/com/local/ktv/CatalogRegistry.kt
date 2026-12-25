@@ -841,41 +841,49 @@ object CatalogRegistry {
     }
 
     /**
-     * 点击歌星取歌：官方库歌手行第 0 列是数字 id，本地库歌手行第 0 列是歌手名。
-     * 数字 id 只查官方库（避免本地库把数字当歌手名模糊匹配出无关歌曲）；
-     * 非数字 id 视为歌手名跨库按名检索，避免本地歌星点开后官方库无结果、
-     * 或官方歌星点开后本地库按编号误命中。
+     * 点击歌星取歌：官方 Muse 库 singers.id 为 UUID（旧版可能是数字），
+     * 本地多聚库歌手行第 0 列直接是歌手名。绝不能只按「是否数字」区分，
+     * 否则官方库 UUID 会被当成歌手名去做 name LIKE，导致歌星下永远无歌曲。
+     *
+     * 策略：官方库优先按 id 精确取歌，取不到再回退按名取歌（兼容歌手名传入）；
+     * 本地库按歌手名跨库检索（UUID 不可能作为歌手名命中，天然无副作用）。
      */
-    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> {
-        val numeric = singerId.toLongOrNull() != null
-        return mergeSongs(offset, limit, "songsBySinger|$singerId") { src -> src.on(
-            { if (numeric) it.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
-              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
-            { if (numeric) mutableListOf()
-              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
+    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> =
+        mergeSongs(offset, limit, "songsBySinger|$singerId") { src -> src.on(
+            { official ->
+                val byId = official.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
+                if (byId.isNotEmpty()) byId else official.songsBySingerName(singerId, 0, MAX_MERGE_ROWS)
+            },
+            { it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
         ) }
-    }
 
     fun countSongsBySinger(singerId: String): Int = withRead {
-        val numeric = singerId.toLongOrNull() != null
         mergedSongs("songsBySinger|$singerId") { src -> src.on(
-            { if (numeric) it.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
-              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
-            { if (numeric) mutableListOf()
-              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
+            { official ->
+                val byId = official.countSongsBySinger(singerId)
+                if (byId > 0) byId else official.countSongsBySingerName(singerId)
+            },
+            { it.countSongsBySingerName(singerId) },
         ) }.size
     }
 
     fun searchSongsBySinger(singerId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "searchSongsBySinger|$singerId|$keyword") { src -> src.on(
-            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
+            { official ->
+                val byId = official.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS)
+                if (byId.isNotEmpty()) byId
+                else official.searchSongsBySingerName(singerId, keyword, 0, MAX_MERGE_ROWS)
+            },
             { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun countSearchSongsBySinger(singerId: String, keyword: String?): Int = withRead {
         mergedSongs("searchSongsBySinger|$singerId|$keyword") { src -> src.on(
-            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
-            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
+            { official ->
+                val byId = official.countSearchSongsBySinger(singerId, keyword)
+                if (byId > 0) byId else official.countSearchSongsBySingerName(singerId, keyword)
+            },
+            { it.countSearchSongsBySinger(singerId, keyword) },
         ) }.size
     }
 

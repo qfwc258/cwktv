@@ -9518,6 +9518,15 @@ class MainActivity : AppCompatActivity() {
         homeCardCategory?.nextFocusRightId = R.id.home_card_local
         homeCardCategory?.nextFocusDownId = R.id.btn_bottom_settings
         // 右侧三张固定推荐卡的纵向焦点链，横向统一回到中间列。
+        // 显式锁住焦点归属：卡片本身可聚焦、禁止焦点落入海报/遮罩等内部子 View，
+        // 右边界自环避免焦点漂出屏幕导致「遥控按了没反应」。
+        listOfNotNull(homeBannerNew, homeBannerOpera, homeBannerDance).forEach { card ->
+            card.isFocusable = true
+            card.isFocusableInTouchMode = false
+            card.isClickable = true
+            card.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            card.nextFocusRightId = card.id
+        }
         homeBannerNew?.nextFocusUpId = R.id.btn_top_tone
         homeBannerNew?.nextFocusLeftId = R.id.home_card_rank
         homeBannerNew?.nextFocusDownId = R.id.home_banner_opera

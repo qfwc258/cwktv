@@ -861,6 +861,13 @@
                         android:layout_height="match_parent"
                         android:background="@drawable/bg_home_banner_scrim" />
 
+                    <!-- 焦点高亮层：随父卡 focused/pressed 状态显示，杜绝海报遮住焦点反馈 -->
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:duplicateParentState="true"
+                        android:background="@drawable/bg_home_banner_focus" />
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -907,6 +914,13 @@
                         android:layout_height="match_parent"
                         android:background="@drawable/bg_home_banner_scrim" />
 
+                    <!-- 焦点高亮层：随父卡 focused/pressed 状态显示，杜绝海报遮住焦点反馈 -->
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:duplicateParentState="true"
+                        android:background="@drawable/bg_home_banner_focus" />
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -951,6 +965,13 @@
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
                         android:background="@drawable/bg_home_banner_scrim" />
+
+                    <!-- 焦点高亮层：随父卡 focused/pressed 状态显示，杜绝海报遮住焦点反馈 -->
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:duplicateParentState="true"
+                        android:background="@drawable/bg_home_banner_focus" />
 
                     <LinearLayout
                         android:layout_width="match_parent"

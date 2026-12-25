@@ -495,6 +495,39 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         )
     }
 
+    /** 按歌手名 + 歌名关键词检索（本地库歌手名传入官方库时的兜底路径）。 */
+    fun searchSongsBySingerName(
+        singerName: String,
+        keyword: String?,
+        offset: Int,
+        limit: Int,
+    ): MutableList<Song> {
+        val args = mutableListOf<String>()
+        val nameCond = songKeywordCondition(keyword.orEmpty(), args, "s.")
+        args += "%$singerName%"
+        args += limit.toString()
+        args += offset.toString()
+        return songs(
+            "$SONG_SELECT WHERE s.deleted_at IS NULL AND $nameCond " +
+                "AND s.id IN (SELECT ssr.song_id FROM song_singer_relations ssr " +
+                "INNER JOIN singers sg ON ssr.singer_id=sg.id WHERE sg.name LIKE ?) " +
+                "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
+            args.toTypedArray(),
+        )
+    }
+
+    fun countSearchSongsBySingerName(singerName: String, keyword: String?): Int {
+        val args = mutableListOf<String>()
+        val nameCond = songKeywordCondition(keyword.orEmpty(), args, "s.")
+        args += "%$singerName%"
+        return count(
+            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND $nameCond " +
+                "AND s.id IN (SELECT ssr.song_id FROM song_singer_relations ssr " +
+                "INNER JOIN singers sg ON ssr.singer_id=sg.id WHERE sg.name LIKE ?)",
+            args.toTypedArray(),
+        )
+    }
+
     fun playlists(offset: Int, limit: Int): MutableList<Array<String?>> {
         compat?.let { return it.playlists(offset, limit) }
         return rows(
@@ -772,14 +805,26 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
     ): String {
         val latinQuery = query.all { it.code < 128 }
         return if (latinQuery) {
-            // 拼音/英文:仅用前缀 GLOB 命中索引列(name_cap 首字母 / name_full 全拼)。
-            // 之前对 name/name_trim 也做 GLOB 会退化成 67 万行全表扫描,导致检索极慢。
-            val pattern = query.uppercase(Locale.ROOT).replace("[", "[[]") + "*"
+            // 拼音/英文前缀：改用「>= 前缀 AND < 前缀+Unicode上界」的范围扫描，
+            // 命中 idx_name_cap_1_... / idx_name_full_1_... B-Tree 索引。
+            // 实测 71 万首官方库单字母 "L"：GLOB 'L*' 约 82s（逐字输入直接卡死、看似无反应），
+            // 范围扫描仅 0.01s。同时兼容大小写混排曲库（官方库全大写，本地库可能全小写）。
+            val upper = query.uppercase(Locale.ROOT)
+            val lower = query.lowercase(Locale.ROOT)
+            val maxChar = String(Character.toChars(0x10FFFF))
             val indexed = columns.filter { it == "name_cap" || it == "name_full" }.ifEmpty { columns }
-            repeat(indexed.size) { args += pattern }
-            indexed.joinToString(prefix = "(", postfix = ")", separator = " OR ") {
-                "$tableAlias$it GLOB ?"
+            val clauses = ArrayList<String>()
+            for (col in indexed) {
+                args += upper
+                args += upper + maxChar
+                clauses += "($tableAlias$col >= ? AND $tableAlias$col < ?)"
+                if (lower != upper) {
+                    args += lower
+                    args += lower + maxChar
+                    clauses += "($tableAlias$col >= ? AND $tableAlias$col < ?)"
+                }
             }
+            clauses.joinToString(prefix = "(", postfix = ")", separator = " OR ")
         } else if (prefixOnly && columns.contains("name_trim")) {
             // 中文前缀范围：命中官方库 idx_name_trim_1_rec_score_-1_... 索引，
             // SQLite 直接做 B-Tree 范围搜索，比 LIKE '%..%' 全表扫描快一个数量级。
@@ -868,13 +913,18 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
             "spell", "spell_full", "initials", "initial", "py", "jp", "abbr")
             .filter { cols.contains(it) }
         if (latin && pinyinCols.isNotEmpty()) {
-            val escaped = query.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
-            val upperPattern = escaped.uppercase(Locale.ROOT) + "*"
-            val lowerPattern = escaped.lowercase(Locale.ROOT) + "*"
+            val upper = query.uppercase(Locale.ROOT)
+            val lower = query.lowercase(Locale.ROOT)
+            val maxChar = String(Character.toChars(0x10FFFF))
             for (col in pinyinCols) {
-                args += upperPattern
-                args += lowerPattern
-                clauses += "(${tableAlias}$col GLOB ? OR ${tableAlias}$col GLOB ?)"
+                args += upper
+                args += upper + maxChar
+                clauses += "(${tableAlias}$col >= ? AND ${tableAlias}$col < ?)"
+                if (lower != upper) {
+                    args += lower
+                    args += lower + maxChar
+                    clauses += "(${tableAlias}$col >= ? AND ${tableAlias}$col < ?)"
+                }
             }
         }
         // 中文查询、无拼音列、或英文/数字歌手名：都在文本列上做包含匹配。

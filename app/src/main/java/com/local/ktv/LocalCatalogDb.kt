@@ -97,15 +97,6 @@ internal val URL_COLS = arrayOf(
 
     private fun urlCacheKey(catalogPath: String?, num: Long): String = "${catalogPath.orEmpty()}|$num"
 
-    /** 下载失败重试前清掉该编号缓存，强制重新向源站取新 auth_key 链接。 */
-    fun invalidateUrlCache(num: Long, catalogPath: String? = null) {
-        synchronized(URL_CACHE) {
-            val key = urlCacheKey(catalogPath, num)
-            URL_CACHE.remove(key)
-            URL_CACHE_EXP.remove(key)
-        }
-    }
-
 class LocalCatalogDb(private val initialPath: String = "") {
     init {
         if (initialPath.isNotEmpty()) runCatching { tryOpen(File(initialPath), "registry") }
@@ -722,6 +713,9 @@ class LocalCatalogDb(private val initialPath: String = "") {
     }
 
     fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+        // 本地多聚曲库没有歌手地区/性别元数据: 细分分组(大陆/港台/男/女等)不参与,
+        // 避免把全部本地歌手塞进任一分桶污染官方分组;「全部歌手」时正常合并展示。
+        if (!area.isNullOrEmpty() || !type.isNullOrEmpty()) return mutableListOf()
         val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return mutableListOf()
         synchronized(this) {
             val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
@@ -989,6 +983,16 @@ class LocalCatalogDb(private val initialPath: String = "") {
     companion object {
     @Volatile private var valCache = ""
     @Volatile private var valExp = 0L
+
+    /** 下载失败重试前清掉该编号缓存，强制重新向源站取新 auth_key 链接。 */
+    @JvmStatic
+    fun invalidateUrlCache(num: Long, catalogPath: String? = null) {
+        synchronized(URL_CACHE) {
+            val key = urlCacheKey(catalogPath, num)
+            URL_CACHE.remove(key)
+            URL_CACHE_EXP.remove(key)
+        }
+    }
 
     /** 内部统一存放导入/下载得到的曲库文件。 */
     val managedDir: File get() = File(AppPaths.databaseDir, "duoju")

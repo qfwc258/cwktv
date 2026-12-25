@@ -485,7 +485,7 @@ object SongOkDownloadManager {
         // 多聚内置解析返回的链接带短期 auth_key：清掉该编号缓存，强制重新取址，
         // 避免重试时反复拿到同一个已过期的 URL。
         runCatching {
-            song.id.toLongOrNull()?.let { num -> LocalCatalogDb.invalidateUrlCache(num, song.catalogPath) }
+            song.id?.toLongOrNull()?.let { num -> LocalCatalogDb.invalidateUrlCache(num, song.catalogPath) }
         }
         (if (foreground) foregroundIo else io).execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))

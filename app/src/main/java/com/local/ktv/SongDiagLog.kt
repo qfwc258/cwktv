@@ -36,23 +36,23 @@ object SongDiagLog {
     fun record(
         stage: String,
         code: String,
-        title: String = "",
-        number: String = "",
-        catalog: String = "",
-        source: String = "",
+        title: String? = "",
+        number: String? = "",
+        catalog: String? = "",
+        source: String? = "",
         httpCode: Int = 0,
-        detail: String = "",
+        detail: String? = "",
     ) {
         val entry = Entry(
             time = synchronized(fmt) { fmt.format(Date()) },
             stage = stage,
             code = code,
-            title = title.take(48),
-            number = number.take(32),
-            catalog = catalog.take(80),
-            source = source.take(80),
+            title = title.orEmpty().take(48),
+            number = number.orEmpty().take(32),
+            catalog = catalog.orEmpty().take(80),
+            source = source.orEmpty().take(80),
             httpCode = httpCode,
-            detail = detail.take(180),
+            detail = detail.orEmpty().take(180),
         )
         synchronized(lock) {
             entries.addLast(entry)
@@ -62,7 +62,8 @@ object SongDiagLog {
 
     @JvmStatic
     fun recent(limit: Int = 20): List<Entry> = synchronized(lock) {
-        entries.takeLast(limit.coerceAtLeast(0)).toList().asReversed()
+        val n = limit.coerceAtLeast(0)
+        entries.toList().takeLast(n).asReversed()
     }
 
     @JvmStatic

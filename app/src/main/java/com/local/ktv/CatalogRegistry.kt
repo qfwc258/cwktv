@@ -280,7 +280,7 @@ object CatalogRegistry {
             append('\n').append(if (item.enabled) "[启用]" else "[停用] ")
                 .append(item.name).append(" (").append(item.kind).append(") ")
                 .append(item.songCount).append(" 首")
-                .append(if (item.ready) "" else " · 未就绪")
+                .append(if (item.available) "" else " · 未就绪")
         }
     }
 
@@ -496,19 +496,28 @@ object CatalogRegistry {
         return value
     }
 
-    /** 全量合并去重并按热度排序，分页与总数均以此为准（不再有 800 条截断）。 */
+    /** 按库交错轮询合并去重，分页与总数均以此为准。 */
     private fun mergedSongs(cacheKey: String, fetch: (Source) -> MutableList<Song>): List<Song> =
         cached(CacheKey(cacheEpoch, "songs", listOf(cacheKey))) {
+            val perSource = sources.map { src ->
+                src to runCatching { fetch(src) }.getOrDefault(mutableListOf())
+            }
             val best = LinkedHashMap<String, Song>()
-            for (src in sources) {
-                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+            val maxRows = perSource.maxOfOrNull { it.second.size } ?: 0
+            // 官方 Muse 与每个本地多聚曲库按各自名次交替进入结果, 保证首页歌星/歌名/
+            // 排行榜/分类/新歌榜各入口从第一页就均衡包含本地曲库歌曲。
+            // 原先按 playCount 全局排序时, 官方库 hot_score 可达 21 亿而本地库仅几千,
+            // 本地歌曲全被挤到队尾, 首页实际看不到本地曲库内容。
+            for (row in 0 until maxRows) {
+                for ((src, list) in perSource) {
+                    if (row >= list.size) continue
+                    val item = list[row]
                     if (item.catalogPath == null) item.catalogPath = src.path
                     val k = songKey(item)
-                    val old = best[k]
-                    if (old == null || item.playCount > old.playCount) best[k] = item
+                    if (!best.containsKey(k)) best[k] = item
                 }
             }
-            best.values.sortedByDescending { it.playCount }
+            best.values.toList()
         }
 
     private fun mergedRows(
@@ -516,10 +525,14 @@ object CatalogRegistry {
         fetch: (Source) -> MutableList<Array<String?>>,
     ): List<Array<String?>> =
         cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
+            val perSource = sources.map { runCatching { fetch(it) }.getOrDefault(mutableListOf()) }
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
-            for (src in sources) {
-                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+            val maxRows = perSource.maxOfOrNull { it.size } ?: 0
+            for (row in 0 until maxRows) {
+                for (list in perSource) {
+                    if (row >= list.size) continue
+                    val item = list[row]
                     if (seen.add(rowKey(item))) out.add(item)
                 }
             }
@@ -536,10 +549,14 @@ object CatalogRegistry {
         fetch: (Source) -> MutableList<Array<String?>>,
     ): List<Array<String?>> =
         cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
+            val perSource = sources.map { runCatching { fetch(it) }.getOrDefault(mutableListOf()) }
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
-            for (src in sources) {
-                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+            val maxRows = perSource.maxOfOrNull { it.size } ?: 0
+            for (row in 0 until maxRows) {
+                for (list in perSource) {
+                    if (row >= list.size) continue
+                    val item = list[row]
                     if (seen.add(singerRowKey(item))) out.add(item)
                 }
             }
@@ -769,18 +786,25 @@ object CatalogRegistry {
         val take = limit.coerceIn(1, 8)
         cached(CacheKey(cacheEpoch, "quick", listOf("singers|$keyword|$take"))) {
             val perSource = take * 2
-            val seen = HashSet<String>()
-            val out = ArrayList<Array<String?>>()
-            for (src in sources) {
-                val rows = runCatching {
+            val perSourceRows = sources.map { src ->
+                runCatching {
                     src.on(
                         { it.searchSingers(keyword, "", "", 0, perSource) },
                         { it.searchSingers(keyword, "", "", 0, perSource) },
                     )
                 }.getOrDefault(mutableListOf())
-                for (item in rows) {
+            }
+            val seen = HashSet<String>()
+            val out = ArrayList<Array<String?>>()
+            // 逐库交错取歌手，避免官方库占满 take 名额导致「歌星直达」看不到本地曲库歌手。
+            for (row in 0 until perSource) {
+                for (rows in perSourceRows) {
+                    if (row >= rows.size) continue
+                    val item = rows[row]
                     if (seen.add(singerRowKey(item))) out.add(item)
+                    if (out.size >= take) break
                 }
+                if (out.size >= take) break
             }
             out.take(take).toMutableList()
         }.toMutableList()

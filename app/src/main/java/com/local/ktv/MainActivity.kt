@@ -5547,9 +5547,10 @@ class MainActivity : AppCompatActivity() {
     private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
         val check = remoteMainSnapshot {
             val found = orderQueue?.firstOrNull { remoteSongId(it) == id }
+            val now = currentSong
             when {
                 found == null -> "NOT_FOUND"
-                currentSong != null && remoteSongId(currentSong) == remoteSongId(found) -> "CURRENT"
+                now != null && remoteSongId(now) == remoteSongId(found) -> "CURRENT"
                 else -> "OK"
             }
         } ?: return remoteError(503, "SERVER_BUSY", "电视端繁忙，请稍后重试")

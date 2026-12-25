@@ -143,7 +143,13 @@ class MainActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private var phoneSearchRunnable = Runnable {}
-    private val io: ExecutorService = Executors.newFixedThreadPool(4)
+    private val io: ExecutorService = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "ktv-main-io").apply {
+            isDaemon = true
+            // 后台下载/曲库扫描期间让位给主线程与播放器解码线程，减少播放卡顿。
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
 
     /**
@@ -6618,7 +6624,7 @@ class MainActivity : AppCompatActivity() {
                     toast("下载失败: " + error)
                 })
             }
-        })
+        }, foreground = true)
     }
 
     private fun showDownloadProgressFor(song: Song) {
@@ -6772,7 +6778,12 @@ class MainActivity : AppCompatActivity() {
     /**
      * 使用 SongOkDownloadManager 下载歌曲到本地。
      */
-    private fun downloadSong(song: Song, extraCallback: DownloadCallback? = null, storageChecked: Boolean = false) {
+    private fun downloadSong(
+        song: Song,
+        extraCallback: DownloadCallback? = null,
+        storageChecked: Boolean = false,
+        foreground: Boolean = false,
+    ) {
         if (SongOkDownloadManager.isDownloading(song)) {
             if (extraCallback != null) extraCallback.onDownloadStart(song)
             return
@@ -6780,13 +6791,15 @@ class MainActivity : AppCompatActivity() {
         if (!storageChecked && autoDeleteSongs && isBelowReservedStorage()) {
             io.execute {
                 purgeColdDownloadedFiles()
-                main.post { downloadSong(song, extraCallback, storageChecked = true) }
+                main.post { downloadSong(song, extraCallback, storageChecked = true, foreground = foreground) }
             }
             return
         }
         if (::stateDatabase.isInitialized) runCatching {
             stateIo.execute { stateDatabase.updateDownload(song, "queued", 0) }
         }
+        val lastDbProgress = java.util.concurrent.atomic.AtomicInteger(-1)
+        val lastDbProgressAt = java.util.concurrent.atomic.AtomicLong(0L)
         download(song, object : DownloadCallback {
             override fun onDownloadStart(song: Song) {
                 if (extraCallback != null) extraCallback.onDownloadStart(song)
@@ -6798,16 +6811,25 @@ class MainActivity : AppCompatActivity() {
                         ?: DownloadTask(song).also { downloads.add(it) }
                     task.state = "下载中"
                     task.progress = 0
-                    refreshSongAdapter()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    syncDownloadsListIfVisible()
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
                 })
             }
 
             override fun onDownloadProgress(song: Song, progress: Int) {
                 if (extraCallback != null) extraCallback.onDownloadProgress(song, progress)
-                if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "downloading", progress)
+                // 后台下载进度节流：状态库写盘是同步 SQLite 事务，高频写会与前台播放
+                // 争抢磁盘 I/O；同时避免把 main Looper 压满导致播放/切歌卡顿。
+                val now = System.currentTimeMillis()
+                val prev = lastDbProgress.get()
+                if (progress == 100 || progress - prev >= 5 || now - lastDbProgressAt.get() >= 600) {
+                    if (progress != prev) {
+                        lastDbProgress.set(progress)
+                        lastDbProgressAt.set(now)
+                        if (::stateDatabase.isInitialized) runCatching {
+                            stateIo.execute { stateDatabase.updateDownload(song, "downloading", progress) }
+                        }
+                    }
                 }
                 main.post(Runnable {
                     for (task in downloads) {
@@ -6816,7 +6838,8 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    // 只轻量刷新 Adapter，不重建下载页外壳与焦点树。
+                    if (currentTabIndex == 6 && browseMode == "downloads") refreshSongAdapter()
                     if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
                 })
             }
@@ -6844,7 +6867,7 @@ class MainActivity : AppCompatActivity() {
                             "current=${currentSong?.let(::stableId)} preparing=$playbackPreparing path=$localPath",
                     )
                     if (shouldAddToQueue) addReadySongToQueue(song)
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    syncDownloadsListIfVisible()
                     if (currentSong?.equals(song) == true && playbackPreparing) hideDownloadProgress()
                     if (!shouldAddToQueue && currentSong?.equals(song) == true && playbackPreparing) {
                         switchToLocalPlayback(song)
@@ -6867,13 +6890,12 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
-                    refreshSongAdapter()
-                    if (currentTabIndex == 6) loadDownloadedList()
+                    syncDownloadsListIfVisible()
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                 })
             }
-        })
+        }, foreground)
     }
 
     /**
@@ -10153,6 +10175,22 @@ class MainActivity : AppCompatActivity() {
         updatePageInfo()
     }
 
+    /**
+     * 下载任务增删时轻量同步下载页列表。
+     * 不调用 [loadDownloadedList]：它会重建子页面外壳、重置焦点并递增 browseRequestVersion，
+     * 后台多首下载时反复执行会打断前台播放与当前浏览。
+     */
+    private fun syncDownloadsListIfVisible() {
+        if (currentTabIndex == 6 && browseMode == "downloads") {
+            visibleSongs.clear()
+            for (task in downloads) visibleSongs.add(task.song)
+            browseTotalCount = downloads.size
+            browseTotalPages = 1
+            updatePageInfo()
+        }
+        refreshSongAdapter()
+    }
+
     private fun loadLocalCatalogPage() {
         browseMode = "local"
         val language = searchLanguage.ifEmpty { browseParam.orEmpty() }
@@ -11210,6 +11248,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prefetchBrowseNeighbors(key: BrowseCacheKey, total: Int) {
+        // 后台下载期间不做邻页预热：避免与前台播放/下载争抢曲库 DB 的磁盘 I/O。
+        if (SongOkDownloadManager.hasActiveDownloads()) return
         val totalPages = (total + key.pageSize - 1) / key.pageSize
         listOf(key.page - 1, key.page + 1)
             .filter { it in 0 until totalPages }

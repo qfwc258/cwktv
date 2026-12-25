@@ -417,17 +417,26 @@ object CatalogRegistry {
             best.values.sortedByDescending { it.playCount }
         }
 
-    private fun mergedRows(cacheKey: String, fetch: (Source) -> MutableList<Array<String?>>): List<Array<String?>> =
+    private fun mergedRows(
+        cacheKey: String,
+        fetch: (Source) -> MutableList<Array<String?>>,
+        keySelector: (Array<String?>) -> String = { rowKey(it) },
+    ): List<Array<String?>> =
         cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
             for (src in sources) {
                 for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
-                    if (seen.add(rowKey(item))) out.add(item)
+                    if (seen.add(keySelector(item))) out.add(item)
                 }
             }
             out
         }
+
+    /** 歌手行去重键：官方库第 0 列是数字 id，本地库第 0 列是歌手名，统一按第 1 列（歌手名）合并。 */
+    private fun singerRowKey(r: Array<String?>): String =
+        (r.getOrNull(1).orEmpty().ifEmpty { r.getOrNull(0).orEmpty() })
+            .trim().lowercase(Locale.ROOT)
 
     private fun <T> takePage(all: List<T>, offset: Int, limit: Int): MutableList<T> {
         if (limit <= 0 || offset < 0 || offset >= all.size) return mutableListOf()
@@ -446,7 +455,8 @@ object CatalogRegistry {
         limit: Int,
         cacheKey: String,
         fetch: (Source) -> MutableList<Array<String?>>,
-    ): MutableList<Array<String?>> = withRead { takePage(mergedRows(cacheKey, fetch), offset, limit) }
+        keySelector: (Array<String?>) -> String = { rowKey(it) },
+    ): MutableList<Array<String?>> = withRead { takePage(mergedRows(cacheKey, fetch, keySelector), offset, limit) }
 
     // ────────────────────── 与 MuseDatabase 对齐的查询 API ──────────────────────
 
@@ -529,13 +539,13 @@ object CatalogRegistry {
     }
 
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit, "searchSingers|$keyword|$area|$type") { src -> src.on(
+        mergeRows(offset, limit, "searchSingers|$keyword|$area|$type", ::singerRowKey) { src -> src.on(
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun searchSingerCount(keyword: String?, area: String?, type: String?): Int = withRead {
-        mergedRows("searchSingers|$keyword|$area|$type") { src -> src.on(
+        mergedRows("searchSingers|$keyword|$area|$type", ::singerRowKey) { src -> src.on(
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
         ) }.size
@@ -595,28 +605,41 @@ object CatalogRegistry {
     }
 
     fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit, "singers|$area|$type") { src -> src.on(
+        mergeRows(offset, limit, "singers|$area|$type", ::singerRowKey) { src -> src.on(
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun singerCount(area: String? = null, type: String? = null): Int = withRead {
-        mergedRows("singers|$area|$type") { src -> src.on(
+        mergedRows("singers|$area|$type", ::singerRowKey) { src -> src.on(
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
         ) }.size
     }
 
-    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit, "songsBySinger|$singerId") { src -> src.on(
-            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
-            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
+    /**
+     * 点击歌星取歌：官方库歌手行第 0 列是数字 id，本地库歌手行第 0 列是歌手名。
+     * 数字 id 只查官方库（避免本地库把数字当歌手名模糊匹配出无关歌曲）；
+     * 非数字 id 视为歌手名跨库按名检索，避免本地歌星点开后官方库无结果、
+     * 或官方歌星点开后本地库按编号误命中。
+     */
+    fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> {
+        val numeric = singerId.toLongOrNull() != null
+        return mergeSongs(offset, limit, "songsBySinger|$singerId") { src -> src.on(
+            { if (numeric) it.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
+              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
+            { if (numeric) mutableListOf()
+              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
         ) }
+    }
 
     fun countSongsBySinger(singerId: String): Int = withRead {
+        val numeric = singerId.toLongOrNull() != null
         mergedSongs("songsBySinger|$singerId") { src -> src.on(
-            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
-            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
+            { if (numeric) it.songsBySinger(singerId, 0, MAX_MERGE_ROWS)
+              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
+            { if (numeric) mutableListOf()
+              else it.songsBySingerName(singerId, 0, MAX_MERGE_ROWS) },
         ) }.size
     }
 

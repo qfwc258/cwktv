@@ -42,8 +42,28 @@ object SongOkDownloadManager {
     private val forcedRetryReasons = ConcurrentHashMap<String, String>()
     private val manuallyCanceled: MutableSet<String> =
         Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val io = Executors.newFixedThreadPool(4)
-    private val watchdog = Executors.newSingleThreadScheduledExecutor()
+    private fun threadFactory(name: String, priority: Int): java.util.concurrent.ThreadFactory =
+        java.util.concurrent.ThreadFactory { runnable ->
+            Thread(runnable, name).apply {
+                isDaemon = true
+                this.priority = priority
+            }
+        }
+
+    /** 后台下载线程池：低优先级 + 收敛并发，避免与前台播放/取址争抢盒子 CPU 与磁盘。 */
+    private val io: ExecutorService = Executors.newFixedThreadPool(
+        2, threadFactory("ktv-dl-bg", Thread.NORM_PRIORITY - 2),
+    )
+    /** 前台点播取址专用：不被后台批量下载排队阻塞，保证点歌即刻响应。 */
+    private val foregroundIo: ExecutorService = Executors.newSingleThreadExecutor(
+        threadFactory("ktv-dl-fg", Thread.NORM_PRIORITY + 1),
+    )
+    private val watchdog = Executors.newSingleThreadScheduledExecutor(
+        threadFactory("ktv-dl-watch", Thread.NORM_PRIORITY - 2),
+    )
+
+    @JvmStatic
+    fun hasActiveDownloads(): Boolean = tasks.isNotEmpty() || pending.isNotEmpty()
 
     @JvmStatic
     fun getLocalFile(song: Song): File {
@@ -91,7 +111,7 @@ object SongOkDownloadManager {
     }
 
     @JvmStatic
-    fun download(song: Song, callback: DownloadCallback?) {
+    fun download(song: Song, callback: DownloadCallback?, foreground: Boolean = false) {
         if (isDownloaded(song)) {
             val localFile = getLocalFile(song)
             Log.i(TAG, "Using verified local file: ${localFile.absolutePath}, ${localFile.length()} bytes")
@@ -103,7 +123,8 @@ object SongOkDownloadManager {
             callback?.onDownloadStart(song)
             return
         }
-        io.execute {
+        val executor = if (foreground) foregroundIo else io
+        executor.execute {
             try {
                 var url = buildDownloadUrl(song)
                 if (url.isEmpty()) {
@@ -119,7 +140,7 @@ object SongOkDownloadManager {
                     if (isNetworkFailure(null, 0)) networkFailed[key] = song
                     callback?.onDownloadFailed(song, "无法生成下载地址")
                 } else {
-                    startDownloadTask(song, url, callback, 0)
+                    startDownloadTask(song, url, callback, 0, foreground)
                 }
             } catch (error: Throwable) {
                 pending.remove(key)
@@ -211,7 +232,13 @@ object SongOkDownloadManager {
         }
     }
 
-    private fun startDownloadTask(song: Song, url: String, callback: DownloadCallback?, attempt: Int) {
+    private fun startDownloadTask(
+        song: Song,
+        url: String,
+        callback: DownloadCallback?,
+        attempt: Int,
+        foreground: Boolean = false,
+    ) {
         val key = songKey(song)
         val target = getLocalFile(song)
         val partial = File(target.parentFile, "${target.name}.download")
@@ -220,7 +247,9 @@ object SongOkDownloadManager {
         val task = OkDownloadTask.Builder(url, partial.parentFile!!)
             .setFilename(partial.name)
             .setPassIfAlreadyCompleted(false)
-            .setMinIntervalMillisCallbackProcess(250)
+            // 单任务单连接：减少分块线程与断点写盘，把带宽/CPU 留给前台播放。
+            .setConnectionCount(1)
+            .setMinIntervalMillisCallbackProcess(400)
             .build()
         tasks[key] = task
         pending.remove(key)
@@ -229,6 +258,8 @@ object SongOkDownloadManager {
         totalLengths[key] = 0
         val downloaded = AtomicLong(0)
         val lastActivityAt = AtomicLong(System.currentTimeMillis())
+        val lastNotifiedProgress = java.util.concurrent.atomic.AtomicInteger(-1)
+        val lastNotifyAt = java.util.concurrent.atomic.AtomicLong(0L)
         var httpResponseCode = 0
 
         scheduleStallCheck(song, task, lastActivityAt, attempt)
@@ -263,6 +294,14 @@ object SongOkDownloadManager {
                 if (total <= 0) return
                 val value = (downloaded.addAndGet(increaseBytes) * 100 / total).toInt().coerceIn(0, 98)
                 progress[key] = value
+                // 进度回调节流：网络分块回调可达每秒数十次，若每次都触发状态库写盘 +
+                // 主线程刷新，会明显拖慢前台播放。这里按「变化≥2% 或 间隔≥400ms」放行。
+                val now = System.currentTimeMillis()
+                val prev = lastNotifiedProgress.get()
+                if (value != 98 && value - prev < 2 && now - lastNotifyAt.get() < 400) return
+                if (value == prev) return
+                lastNotifiedProgress.set(value)
+                lastNotifyAt.set(now)
                 callbacks[key]?.onDownloadProgress(song, value)
             }
 
@@ -277,7 +316,7 @@ object SongOkDownloadManager {
                     if (retryable && attempt < MAX_RETRY_COUNT) {
                         clearBrokenDownload(task, target)
                         val response = if (httpResponseCode > 0) " HTTP $httpResponseCode" else ""
-                        retry(song, cb, attempt + 1, forcedReason ?: "${cause.name}$response")
+                        retry(song, cb, attempt + 1, forcedReason ?: "${cause.name}$response", foreground)
                     } else {
                         pending.remove(key)
                         progress.remove(key)
@@ -292,7 +331,9 @@ object SongOkDownloadManager {
                 pending.add(key)
                 progress[key] = 99
                 cb?.onDownloadProgress(song, 99)
-                io.execute { finalizeDownload(song, task, target, partial, cb, attempt) }
+                (if (foreground) foregroundIo else io).execute {
+                    finalizeDownload(song, task, target, partial, cb, attempt, foreground)
+                }
             }
         })
     }
@@ -304,6 +345,7 @@ object SongOkDownloadManager {
         partial: File,
         callback: DownloadCallback?,
         attempt: Int,
+        foreground: Boolean = false,
     ) {
         val key = songKey(song)
         try {
@@ -311,7 +353,7 @@ object SongOkDownloadManager {
             if (!downloadedFile.exists() || downloadedFile.length() < MIN_VALID_FILE_SIZE) {
                 val size = downloadedFile.takeIf(File::exists)?.length() ?: 0L
                 clearBrokenDownload(task, target)
-                retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理")
+                retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理", foreground)
                 return
             }
             if (TsDecryptor.isEncrypted(downloadedFile)) {
@@ -321,7 +363,7 @@ object SongOkDownloadManager {
                 val replaced = decryptedOk && downloadedFile.delete() && decrypted.renameTo(downloadedFile)
                 if (!replaced) {
                     clearBrokenDownload(task, target)
-                    retryOrFail(song, callback, attempt, "decrypt failed", "歌曲解密失败，异常文件已删除")
+                    retryOrFail(song, callback, attempt, "decrypt failed", "歌曲解密失败，异常文件已删除", foreground)
                     return
                 }
                 downloadedFile = task.file ?: partial
@@ -350,7 +392,7 @@ object SongOkDownloadManager {
             }
             if (!downloadedFile.renameTo(target)) {
                 clearBrokenDownload(task, target)
-                retryOrFail(song, callback, attempt, "rename failed", "下载文件落盘失败")
+                retryOrFail(song, callback, attempt, "rename failed", "下载文件落盘失败", foreground)
                 return
             }
             pending.remove(key)
@@ -362,7 +404,7 @@ object SongOkDownloadManager {
         } catch (error: Throwable) {
             Log.e(TAG, "Finalizing download failed: ${song.title}", error)
             clearBrokenDownload(task, target)
-            retryOrFail(song, callback, attempt, error.message ?: "finalize failed", "下载文件处理失败")
+            retryOrFail(song, callback, attempt, error.message ?: "finalize failed", "下载文件处理失败", foreground)
         }
     }
 
@@ -372,9 +414,10 @@ object SongOkDownloadManager {
         attempt: Int,
         reason: String,
         terminalMessage: String,
+        foreground: Boolean = false,
     ) {
         if (attempt < MAX_RETRY_COUNT) {
-            retry(song, callback, attempt + 1, reason)
+            retry(song, callback, attempt + 1, reason, foreground)
         } else {
             val key = songKey(song)
             pending.remove(key)
@@ -410,7 +453,13 @@ object SongOkDownloadManager {
         File(partial.parentFile, "${partial.name}.decrypted").delete()
     }
 
-    private fun retry(song: Song, callback: DownloadCallback?, attempt: Int, reason: String) {
+    private fun retry(
+        song: Song,
+        callback: DownloadCallback?,
+        attempt: Int,
+        reason: String,
+        foreground: Boolean = false,
+    ) {
         Log.w(TAG, "Retrying ${song.title}, attempt=$attempt, reason=$reason")
         val key = songKey(song)
         pending.add(key)
@@ -418,19 +467,19 @@ object SongOkDownloadManager {
         callback?.onDownloadProgress(song, 0)
         song.downloadUrl = null
         SongApiClient.clearTokenCache()
-        io.execute {
+        (if (foreground) foregroundIo else io).execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))
             val url = runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")
             if (url.isEmpty()) {
                 if (attempt < MAX_RETRY_COUNT) {
-                    retry(song, callback, attempt + 1, "refresh download URL failed")
+                    retry(song, callback, attempt + 1, "refresh download URL failed", foreground)
                 } else {
                     pending.remove(key)
                     progress.remove(key)
                     callback?.onDownloadFailed(song, "刷新下载地址失败")
                 }
             } else {
-                startDownloadTask(song, url, callback, attempt)
+                startDownloadTask(song, url, callback, attempt, foreground)
             }
         }
     }

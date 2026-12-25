@@ -68,6 +68,12 @@ internal val URL_COLS = arrayOf(
         "filepath", "local_path", "file", "filename", "path",
     )
     private val PREFERRED_TABLES = arrayOf("song", "songs", "ktv_song", "song_list", "music", "ktv", "media")
+    private val SINGER_NAME_COLS = arrayOf("singer_names", "singer", "singer_name", "artist")
+    private val SINGER_PINYIN_COLS = arrayOf(
+        "singer_pinyin", "singer_cap", "singer_full", "singer_initials", "singer_spell",
+        "pinyin", "pinyin_full", "spell", "spell_full", "initials", "py", "jp", "abbr",
+    )
+    private val SINGER_SPLIT = Regex("[,，;；/、|]+")
     private val STD_LANGS = arrayOf("国语", "粤语", "闽南语", "英语", "日语", "韩语")
     private val LANG_FALLBACK = arrayOf(
         "1" to "国语", "2" to "粤语", "3" to "闽南语", "4" to "英语", "5" to "日语", "6" to "韩语",
@@ -451,9 +457,11 @@ class LocalCatalogDb(private val initialPath: String = "") {
     }
 
     private fun singerCondition(keyword: String, args: MutableList<String>): String {
-        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: "''"
-        args.add("%$keyword%")
-        return "$cSinger LIKE ?"
+        val columns = singerColumns()
+        if (columns.isEmpty()) return "0"
+        val pattern = "%$keyword%"
+        columns.forEach { args.add(pattern) }
+        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
     }
 
     private fun languageCondition(language: String?, args: MutableList<String>): String {
@@ -610,48 +618,71 @@ class LocalCatalogDb(private val initialPath: String = "") {
         }.getOrDefault(0)
     }
 
+    /** 歌手检索可匹配的列：歌手名 + 曲库自带的拼音/首字母/全拼列（若存在）。 */
+    private fun singerColumns(): List<String> {
+        val out = LinkedHashSet<String>()
+        SINGER_NAME_COLS.forEach { col(it)?.let(out::add) }
+        SINGER_PINYIN_COLS.forEach { col(it)?.let(out::add) }
+        return out.toList()
+    }
+
+    /**
+     * 本地曲库歌星搜索：
+     * 1) 同时匹配歌手名与拼音/首字母列（与歌曲搜索能力对齐）；
+     * 2) 拆分一歌多歌手字段（如「张学友;刘德华」）为单个歌手，点击后可精准取到该歌手歌曲；
+     * 3) 分页与计数共用同一份结果，避免总页数与列表不符。
+     */
+    private fun searchSingerNames(q: String): List<String> {
+        val cSinger = col(*SINGER_NAME_COLS) ?: return emptyList()
+        val columns = singerColumns()
+        val pattern = "%$q%"
+        val args = ArrayList<String>()
+        repeat(columns.size) { args.add(pattern) }
+        val cond = columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
+        val latinQuery = q.all { it.code < 128 }
+        val out = LinkedHashSet<String>()
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return emptyList()
+            runCatching {
+                db.rawQuery(
+                    "SELECT $cSinger FROM \"${songTable.replace("\"", "")}\" WHERE $cond LIMIT 40000",
+                    args.toTypedArray(),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val raw = str(c, 0)
+                        if (raw.isEmpty()) continue
+                        for (part in raw.split(SINGER_SPLIT)) {
+                            val name = part.trim().trim('"', '\'', '(', ')', '（', '）')
+                            if (name.isEmpty()) continue
+                            // 拼音列命中时，中文歌手名本身不含拼音串，需保留；
+                            // 纯英文/数字歌手名仍要求包含关键词，避免拼音命中带出无关英文名。
+                            if (latinQuery && name.none { it.code >= 128 } &&
+                                !name.contains(q, ignoreCase = true)
+                            ) continue
+                            out.add(name)
+                        }
+                    }
+                }
+            }.onFailure { Log.w(TAG, "searchSingers failed: $q", it) }
+        }
+        return out.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it })
+    }
+
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
         val q = keyword?.trim().orEmpty()
         if (q.isEmpty()) return singers(area, type, offset, limit)
-        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return mutableListOf()
-        synchronized(this) {
-            val db = database?.takeIf { it.isOpen } ?: return mutableListOf()
-            return runCatching {
-                db.rawQuery(
-                    "SELECT DISTINCT $cSinger FROM \"${songTable.replace("\"", "")}\" " +
-                        "WHERE $cSinger LIKE ? ORDER BY $cSinger COLLATE NOCASE LIMIT ? OFFSET ?",
-                    arrayOf("%$q%", limit.toString(), offset.toString()),
-                ).use { c ->
-                    buildList {
-                        while (c.moveToNext()) {
-                            val n = str(c, 0)
-                            if (n.isNotEmpty()) add(arrayOf<String?>(n, n, "", "", "0", null))
-                        }
-                    }.toMutableList()
-                }
-            }.getOrDefault(mutableListOf())
-        }
+        return searchSingerNames(q).drop(offset).take(limit)
+            .map { n -> arrayOf<String?>(n, n, "", "", "0", null) }.toMutableList()
     }
 
     fun searchSingerCount(keyword: String?, area: String?, type: String?): Int {
         val q = keyword?.trim().orEmpty()
         if (q.isEmpty()) return singerCount(area, type)
-        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return 0
-        return runCatching {
-            synchronized(this) {
-                database?.rawQuery(
-                    "SELECT COUNT(DISTINCT $cSinger) FROM \"${songTable.replace("\"", "")}\" WHERE $cSinger LIKE ?",
-                    arrayOf("%$q%"),
-                )?.use { if (it.moveToFirst()) it.getInt(0) else 0 } ?: 0
-            }
-        }.getOrDefault(0)
+        return searchSingerNames(q).size
     }
 
-    private fun singerWhere(singerName: String, args: MutableList<String>): String {
-        val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return "0"
-        args.add("%$singerName%")
-        return "$cSinger LIKE ?"
-    }
+    private fun singerWhere(singerName: String, args: MutableList<String>): String =
+        singerCondition(singerName, args)
 
     fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> =
         songsBySingerName(singerId, offset, limit)

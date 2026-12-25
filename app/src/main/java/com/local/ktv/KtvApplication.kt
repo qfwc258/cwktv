@@ -30,6 +30,11 @@ class KtvApplication : Application() {
         instanceRef = this
         enableCompatVectorsForLegacy()
         OkDownload.setSingletonInstance(OkDownload.Builder(this).build())
+        // 后台批量下载与前台播放取址共用电视盒子的网络/CPU/磁盘：
+        // 全局并行下载数从默认 5 收敛到 2，避免后台下载把前台播放挤到缓冲卡顿。
+        runCatching {
+            com.liulishuo.okdownload.core.dispatcher.DownloadDispatcher.setMaxParallelRunningCount(2)
+        }
         Log.i(TAG, "KTV application initialized without native services")
     }
 

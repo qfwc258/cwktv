@@ -14,6 +14,8 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
     private var cdnPath = DEFAULT_CDN_PATH
     /** 多曲库聚合中心：官方 Muse 与多个本地 .db 可同时启用、合并检索。 */
     private var compat: CatalogRegistry? = null
+    /** singers 表实际列缓存：避免歌星搜索引用不存在的拼音列被 SQLite 异常吞掉而返回空。 */
+    @Volatile private var singerColumnsCache: Set<String>? = null
 
     fun open(): Boolean {
         if (database != null || compat != null) return isAvailable()
@@ -45,6 +47,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         compat = null
         available = false
         cdnPath = DEFAULT_CDN_PATH
+        singerColumnsCache = null
     }
 
     fun isAvailable(): Boolean = available && (compat != null || database?.isOpen == true)
@@ -115,12 +118,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
         val singerArgs = mutableListOf<String>()
-        val singerCondition = textKeywordCondition(
-            query,
-            "sg.",
-            listOf("name", "name_cap", "name_full", "name_trim"),
-            singerArgs,
-        )
+        val singerCondition = singerKeywordCondition(query, "sg.", singerArgs)
         return songs(
             "$SONG_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
@@ -136,12 +134,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return 0
         val singerArgs = mutableListOf<String>()
-        val singerCondition = textKeywordCondition(
-            query,
-            "sg.",
-            listOf("name", "name_cap", "name_full", "name_trim"),
-            singerArgs,
-        )
+        val singerCondition = singerKeywordCondition(query, "sg.", singerArgs)
         return count(
             "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS (" +
                 "SELECT 1 FROM song_singer_relations ssr " +
@@ -162,7 +155,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return singers(area, type, offset, limit)
         val args = mutableListOf<String>()
-        val condition = textKeywordCondition(query, "", listOf("name", "name_cap", "name_full", "name_trim"), args)
+        val condition = singerKeywordCondition(query, "", args)
         val filters = StringBuilder()
         if (!area.isNullOrEmpty()) {
             filters.append(" AND area=?")
@@ -192,7 +185,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return singerCount(area, type)
         val args = mutableListOf<String>()
-        val condition = textKeywordCondition(query, "", listOf("name", "name_cap", "name_full", "name_trim"), args)
+        val condition = singerKeywordCondition(query, "", args)
         val filters = StringBuilder()
         if (!area.isNullOrEmpty()) {
             filters.append(" AND area=?")
@@ -674,6 +667,62 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
                 "$tableAlias$it LIKE ?"
             }
         }
+    }
+
+    /**
+     * 歌星检索条件：按 singers 表实际存在的列动态拼装。
+     *
+     * 历史上这里直接复用 songs 表的 [textKeywordCondition]，一旦 singers 表缺少
+     * name_cap / name_full / name_trim 中任一列，SQLite 抛 "no such column" 后被
+     * rows()/count() 吞掉，表现为「歌星搜索完全搜不出结果」。
+     * 现在先探测实际列，缺列时优雅回退到 name，GLOB 大小写双试兼顾拼音列大小写差异。
+     */
+    private fun singerColumns(): Set<String> {
+        singerColumnsCache?.let { return it }
+        val cols = runCatching {
+            database?.rawQuery("PRAGMA table_info(singers)", null)?.use { c ->
+                val out = HashSet<String>()
+                while (c.moveToNext()) out.add(c.getString(1).lowercase(Locale.ROOT))
+                out
+            }
+        }.getOrNull() ?: emptySet()
+        singerColumnsCache = cols
+        return cols
+    }
+
+    private fun singerKeywordCondition(
+        query: String,
+        tableAlias: String,
+        args: MutableList<String>,
+    ): String {
+        val cols = singerColumns()
+        val latin = query.all { it.code < 128 }
+        val clauses = ArrayList<String>()
+        if (latin) {
+            val escaped = query.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+            val upperPattern = escaped.uppercase(Locale.ROOT) + "*"
+            val lowerPattern = escaped.lowercase(Locale.ROOT) + "*"
+            for (col in listOf("name_cap", "name_full")) {
+                if (cols.contains(col)) {
+                    args += upperPattern
+                    args += lowerPattern
+                    clauses += "(${tableAlias}$col GLOB ? OR ${tableAlias}$col GLOB ?)"
+                }
+            }
+        }
+        // 中文查询、无拼音列、或英文/数字歌手名：都在文本列上做包含匹配。
+        if (!latin || clauses.isEmpty() || cols.contains("name")) {
+            val pattern = "%$query%"
+            if (cols.contains("name_trim")) {
+                args += pattern
+                clauses += "${tableAlias}name_trim LIKE ?"
+            }
+            if (cols.contains("name")) {
+                args += pattern
+                clauses += "${tableAlias}name LIKE ?"
+            }
+        }
+        return if (clauses.isEmpty()) "1=0" else clauses.joinToString(" OR ", "(", ")")
     }
 
     private fun readCdnPath(): String {

@@ -32,6 +32,9 @@ object SingerAvatarLoader {
     }
     private val waiting = ConcurrentHashMap<String, CopyOnWriteArrayList<WeakReference<ImageView>>>()
 
+    /** 系统低内存时释放头像位图缓存，避免长时播放累积占用导致进程被回收。 */
+    fun trimMemory() = runCatching { memory.evictAll() }
+
     fun load(view: ImageView, imageUrl: String?, placeholder: Int) {
         val key = imageUrl.orEmpty()
         view.tag = key

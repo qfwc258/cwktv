@@ -351,6 +351,7 @@ class MainActivity : AppCompatActivity() {
     private val lyricLines: MutableList<LyricLine?> = ArrayList<LyricLine?>()
     private val lyricTicker: Runnable = object : Runnable {
         override fun run() {
+            if (isFinishing || isDestroyed) return
             updateFullScreenProgress()
             updateLyricView()
             // 播放会话会随歌曲变化，均衡器需要周期性对齐到当前实际播放的会话。
@@ -526,6 +527,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstance = this
         getWindow().getDecorView().setSystemUiVisibility(
             (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -1101,6 +1103,11 @@ class MainActivity : AppCompatActivity() {
         main.removeCallbacks(lyricTicker)
         main.removeCallbacks(autoFullscreenRunnable)
         main.removeCallbacks(remoteNetworkMonitor)
+        main.removeCallbacks(ktvHeartbeatRunnable)
+        main.removeCallbacks(hideFullScreenChromeRunnable)
+        main.removeCallbacks(hidePlaybackModeNotice)
+        main.removeCallbacks(hideSongIntroNotice)
+        activeInstance = null
         KtvNetworkMonitor.stop()
         stopRecording(false)
         unregisterMicInputWatcher()
@@ -12566,6 +12573,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        /** 当前存活的主界面实例，供系统低内存时释放内存缓存。 */
+        @Volatile var activeInstance: MainActivity? = null
+            private set
+
+        /** 系统内存紧张时清理非必要缓存，降低电视盒被 LMK 杀进程（表现为「播放一阵子闪退」）的概率。 */
+        fun trimMemoryCaches() {
+            val activity = activeInstance ?: return
+            runCatching {
+                synchronized(activity.remoteSongCache) { activity.remoteSongCache.clear() }
+                activity.remoteSearchCache.clear()
+                activity.lyricLines.clear()
+                activity.visibleSongs.clear()
+                activity.visibleSingers.clear()
+                activity.visiblePlaylists.clear()
+                SingerAvatarLoader.trimMemory()
+                Log.i("MainActivity", "low memory caches trimmed")
+            }
+        }
+
         // ===== 歌曲源设备身份(用于 w.w345.my 等歌曲源的保活/认证伪装) =====
         // 歌曲源通过共享后台按 device 判定合法性, App 会向 hbeat.ktvsky.com
         // 周期心跳(whoami)维持设备活跃;本 App 若不做心跳,设备可能被判为不合法而限流。

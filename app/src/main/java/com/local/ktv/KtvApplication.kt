@@ -33,6 +33,17 @@ class KtvApplication : Application() {
         instanceRef = this
         enableCompatVectorsForLegacy()
         KtvCrashGuard.install(this)
+        // 电视盒内存有限，长时播放 + 后台下载 + 多曲库并用容易触发系统低内存回收（表现为闪退）。
+        // 收到低内存告警时主动释放非必要内存缓存，保住前台播放进程。
+        registerComponentCallbacks(object : android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: android.content.res.Configuration) = Unit
+            override fun onLowMemory() = MainActivity.trimMemoryCaches()
+            override fun onTrimMemory(level: Int) {
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    MainActivity.trimMemoryCaches()
+                }
+            }
+        })
         runCatching { OkDownload.setSingletonInstance(OkDownload.Builder(this).build()) }
             .onFailure { Log.e(TAG, "OkDownload init failed", it) }
         // 后台批量下载与前台播放取址共用电视盒子的网络/CPU/磁盘：
@@ -150,19 +161,38 @@ object KtvCrashGuard {
             append(Log.getStackTraceString(error))
         }
         Log.e(TAG, "UNCAUGHT on $threadName: ${error.message}", error)
+        var saved = ""
         runCatching {
             val app = context ?: runCatching { KtvApplication.getInstance() }.getOrNull()
             val dir = File(app?.cacheDir ?: return@runCatching, "crash")
             dir.mkdirs()
             // 多线程可能同时崩溃，串行化写盘避免互相覆盖或半截文件。
             synchronized(recordLock) {
-                File(dir, "last_crash.txt").writeText(text.take(64 * 1024))
+                val last = File(dir, "last_crash.txt")
+                last.writeText(text.take(64 * 1024))
+                saved = text.take(64 * 1024)
                 val history = File(dir, "crash_history.txt")
                 val previous = if (history.isFile) history.readText() else ""
                 val entry = text.lines().take(14).joinToString("\n") + "\n---\n"
                 history.writeText((entry + previous).take(16 * 1024))
             }
         }
-        runCatching { MiliLog.warn("CRASH $threadName: ${error.javaClass.simpleName}: ${error.message}") }
+        // 远程日志同步上报关键堆栈（MiliLog 单条上限 900 字符）：
+        // 仅报异常类型、消息与关键帧，便于在无设备 logcat 时直接定位长时播放闪退根因。
+        runCatching {
+            val keyFrames = (saved.ifBlank { Log.getStackTraceString(error) }).lines()
+                .filter { it.trimStart().startsWith("at com.local.ktv") || it.trimStart().startsWith("Caused by") }
+                .take(4)
+                .joinToString(" | ") { it.trim() }
+            val report = "CRASH $threadName: ${error.javaClass.simpleName}: ${error.message} $keyFrames"
+            MiliLog.error(report.take(880))
+        }
     }
+
+    /** 读取最近一次崩溃堆栈，供局域网诊断接口返回给手机端。 */
+    fun lastCrashText(): String = runCatching {
+        val app = runCatching { KtvApplication.getInstance() }.getOrNull() ?: return@runCatching ""
+        val file = File(app.cacheDir, "crash/last_crash.txt")
+        if (file.isFile) file.readText().take(32 * 1024) else ""
+    }.getOrDefault("")
 }

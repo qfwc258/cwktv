@@ -179,6 +179,13 @@ class LocalRemoteServer(private val context: Context) {
                     path == "/mobile/logo.css" -> asset("mobile/logo.css", "text/css; charset=utf-8")
                     path == "/mobile/app.js" -> asset("mobile/app.js", "application/javascript; charset=utf-8")
                     path == "/res/drawable-nodpi/ktv_logo.png" -> logoAsset()
+                    // 局域网诊断：手机浏览器直接访问 http://<电视IP>:<端口>/api/v1/crashlog
+                    // 即可查看最近一次崩溃堆栈，便于定位长时播放闪退。
+                    path == "/api/v1/crashlog" -> ApiResponse(
+                        200,
+                        KtvCrashGuard.lastCrashText().ifBlank { "暂无崩溃记录" },
+                        "text/plain; charset=utf-8",
+                    )
                     path.startsWith("/api/v1/") -> callback?.handle(method, path, query, body)
                         ?: ApiResponse(503, error("NOT_READY", "服务尚未准备完成"))
                     else -> ApiResponse(404, error("NOT_FOUND", "接口不存在"))

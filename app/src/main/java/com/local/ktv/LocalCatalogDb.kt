@@ -163,6 +163,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
         langNameById.clear(); langIdsByName.clear()
         typeNameById.clear(); categoryTypeIds.clear()
         categoryNameById.clear(); categoryListCache.clear()
+        themeCardsCache = null
         synchronized(VAL_LOCK) { valCache = ""; valExp = 0L }
     }
 
@@ -859,7 +860,127 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return count(singerWhere(singerName, args), args.toTypedArray())
     }
 
-    // 多聚曲库没有麦动专属歌单表：用语种/分类/热度榜单虚拟出等价歌单入口。
+    // ────────────────────── 主题歌单匹配（供官方榜单/歌单注入本地歌曲） ──────────────────────
+
+    /** 泛榜单词：命中即认为该歌单可贡献本地曲库歌曲，按热度或入库顺序取全部本地歌。 */
+    private val GENERIC_THEME_WORDS = arrayOf(
+        "热歌", "热门", "排行", "榜单", "飙升", "推荐", "经典", "精选", "金曲",
+        "流行", "必唱", "点唱", "新歌", "最新", "新曲", "榜", "红歌", "好歌", "名曲",
+    )
+
+    /** 细分主题词 → 命中本地歌名或分类列的关键词。 */
+    private val THEME_KEYWORDS: List<Pair<Array<String>, Array<String>>> = listOf(
+        arrayOf("戏曲", "黄梅戏", "京剧", "粤剧", "越剧", "豫剧", "评剧", "昆曲", "曲剧", "梆子", "花鼓戏", "二人转", "潮剧", "剧种") to
+            arrayOf("戏曲", "黄梅戏", "京剧", "粤剧", "越剧", "豫剧", "评剧", "昆曲", "曲剧", "梆子", "花鼓戏", "二人转", "潮剧"),
+        arrayOf("广场舞", "舞曲", "劲舞", "热舞", "交谊舞", "健身舞", "水兵舞") to
+            arrayOf("广场舞", "舞曲", "劲舞", "热舞", "交谊舞", "健身舞", "水兵舞"),
+        arrayOf("红歌", "军歌", "爱国", "颂歌") to arrayOf("红歌", "军歌", "爱国", "颂歌"),
+        arrayOf("民歌", "民族", "民谣") to arrayOf("民歌", "民族", "民谣"),
+        arrayOf("儿歌", "少儿", "童谣", "儿童") to arrayOf("儿歌", "少儿", "童谣", "儿童"),
+        arrayOf("情歌", "爱情", "恋爱") to arrayOf("情歌", "爱情", "恋爱"),
+        arrayOf("摇滚", "朋克", "金属") to arrayOf("摇滚", "朋克", "金属"),
+        arrayOf("古风", "中国风", "国风", "戏歌") to arrayOf("古风", "中国风", "国风", "戏歌"),
+        arrayOf("怀旧", "老歌") to arrayOf("怀旧", "老歌"),
+        arrayOf("DJ", "dj", "迪斯科", "电音") to arrayOf("DJ", "dj", "迪斯科", "电音"),
+    )
+
+    /**
+     * 按官方歌单/榜单名称解析本地曲库的 WHERE 条件。
+     * 返回 null 表示主题不相关、不贡献本地歌曲，绝不把无关本地歌塞进任意官方歌单；
+     * 返回空串表示"全部本地歌"（用于热歌榜/新歌榜等泛榜单，按对应顺序取）。
+     */
+    private fun themeCondition(theme: String, args: MutableList<String>): String? {
+        val t = theme.trim()
+        if (t.isEmpty()) return null
+        synchronized(metaLock) { if (!metaLoaded) ensureMetaLocked() }
+        // 1) 语种或分类名直接命中（多聚库 song_language / song_category）
+        if (langIdsByName.containsKey(t)) {
+            val langArgs = ArrayList<String>()
+            val cond = languageCondition(t, langArgs)
+            if (cond.isNotEmpty()) { args.addAll(langArgs); return cond }
+        }
+        synchronized(metaLock) {
+            if (categoryListCache.any { it.equals(t, true) }) {
+                val catArgs = ArrayList<String>()
+                val cond = categoryCondition(t, catArgs)
+                if (cond.isNotEmpty()) { args.addAll(catArgs); return cond }
+            }
+        }
+        // 2) 细分主题关键词（如"黄梅戏""广场舞""红歌"）
+        for ((triggers, keywords) in THEME_KEYWORDS) {
+            if (triggers.any { t.contains(it, true) }) {
+                val cName = col("name", "title", "song_name") ?: return null
+                val cType = col("type_id", "type", "category")
+                val clauses = ArrayList<String>()
+                for (kw in keywords) {
+                    args.add("%$kw%")
+                    clauses.add("$cName LIKE ?")
+                    if (cType != null) { args.add("%$kw%"); clauses.add("$cType LIKE ?") }
+                }
+                return clauses.joinToString(" OR ", "(", ")")
+            }
+        }
+        // 3) 泛榜单词（热歌榜/新歌榜/飙升榜…）→ 全部本地歌按热度或入库顺序
+        if (GENERIC_THEME_WORDS.any { t.contains(it, true) }) return ""
+        // 4) 其它名称用词面模糊匹配歌名，避免全量注入污染官方歌单
+        val nameArgs = ArrayList<String>()
+        val cond = nameCondition(t, nameArgs)
+        args.addAll(nameArgs)
+        return cond
+    }
+
+    /** 按官方榜单/歌单名称取本地主题歌曲，供官方榜单/歌单注入本地内容。 */
+    fun themeSongs(theme: String, offset: Int, limit: Int): MutableList<Song> {
+        val args = ArrayList<String>()
+        val cond = themeCondition(theme, args) ?: return mutableListOf()
+        val order = if (theme.contains("新歌") || theme.contains("最新") || theme.contains("新曲")) {
+            "rowid DESC"
+        } else orderByHot()
+        return query(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() }, order, limit, offset)
+    }
+
+    fun countThemeSongs(theme: String): Int {
+        val args = ArrayList<String>()
+        val cond = themeCondition(theme, args) ?: return 0
+        return count(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() })
+    }
+
+    /** 在官方歌单主题内按关键词检索本地歌曲。 */
+    fun searchThemeSongs(theme: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+        val args = ArrayList<String>()
+        val cond = themeCondition(theme, args) ?: return mutableListOf()
+        val q = keyword?.trim().orEmpty()
+        val nameArgs = ArrayList<String>()
+        val nameCond = nameCondition(q, nameArgs)
+        args.addAll(nameArgs)
+        val where = listOf(cond, nameCond).filter(String::isNotEmpty).joinToString(" AND ")
+        return query(where, args.toTypedArray().takeIf { it.isNotEmpty() }, orderByHot(), limit, offset)
+    }
+
+    /** 本地曲库贡献的主题歌单名（仅在库内确有匹配歌曲时生成卡片）。 */
+    private val THEME_CARD_NAMES = arrayOf(
+        "广场舞", "戏曲", "红歌", "民歌", "儿歌", "情歌", "摇滚", "古风", "怀旧", "DJ",
+    )
+
+    /** 戏曲标签组的剧种子歌单名，用于首页「戏曲」→ 剧种歌单网格。 */
+    private val OPERA_GENRES = arrayOf(
+        "黄梅戏", "京剧", "粤剧", "越剧", "豫剧", "评剧", "昆曲", "曲剧", "花鼓戏", "二人转", "潮剧",
+    )
+
+    /** 主题卡片缓存（避免每次 categoryPlaylists 都跑 10 次 COUNT）。 */
+    private var themeCardsCache: List<String>? = null
+
+    private fun themeCards(): List<String> {
+        themeCardsCache?.let { return it }
+        val out = THEME_CARD_NAMES.filter { countThemeSongs(it) > 0 }
+        themeCardsCache = out
+        return out
+    }
+
+    private fun themeConditionForPlaylist(playlistId: String, args: MutableList<String>): String? =
+        themeCondition(playlistId.removePrefix("duoju_theme:"), args)
+
+    // 多聚曲库没有麦动专属歌单表：用语种/分类/热度榜单/主题虚拟出等价歌单入口。
     private fun virtualPlaylists(): MutableList<Array<String?>> {
         val out = mutableListOf<Array<String?>>()
         out.add(arrayOf("duoju_hot", "热门排行", "0", "0"))
@@ -869,6 +990,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
             if (!metaLoaded) ensureMetaLocked()
             for (cat in categoryListCache) out.add(arrayOf("duoju_cat:$cat", cat, "0", "0"))
         }
+        for (theme in themeCards()) out.add(arrayOf("duoju_theme:$theme", theme, "0", "0"))
         return out
     }
 
@@ -895,6 +1017,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
             val cond = categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
             if (cond.isEmpty()) 0 else count(cond, args.toTypedArray())
         }
+        playlistId.startsWith("duoju_theme:") -> countThemeSongs(playlistId.removePrefix("duoju_theme:"))
         playlistId.isEmpty() || playlistId == "duoju_hot" || playlistId == "duoju_new" -> songCount()
         // 其它为官方曲库的歌单 ID：本库不参与，不能回退成全部/热门歌曲污染合并结果。
         else -> 0
@@ -902,15 +1025,31 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
         val q = keyword?.trim().orEmpty()
-        val all = virtualPlaylists().filter { q.isEmpty() || it[1].orEmpty().contains(q, true) }
-        return all.drop(offset).take(limit).toMutableList()
+        val base = virtualPlaylists().filter { q.isEmpty() || it[1].orEmpty().contains(q, true) }.toMutableList()
+        // 按主题关键词（如「广场舞」「戏曲」）检索分类歌单时，若词面未命中卡片名，
+        // 但本地库确有该主题歌曲，则补一张对应主题的虚拟歌单卡片。
+        if (q.isNotEmpty() && base.none { it[1].orEmpty().equals(q, true) } && countThemeSongs(q) > 0) {
+            base.add(arrayOf("duoju_theme:$q", q, "0", "0"))
+        }
+        return base.drop(offset).take(limit).toMutableList()
     }
 
     fun categoryPlaylistCount(keyword: String?): Int = categoryPlaylists(keyword, 0, Int.MAX_VALUE).size
 
-    fun tagGroupPlaylists(groupName: String?, offset: Int, limit: Int): MutableList<Array<String?>> = mutableListOf()
+    /** 戏曲标签组：本地库按剧种（黄梅戏/京剧…）生成等价剧种歌单卡片，与官方剧种歌单交错。 */
+    fun tagGroupPlaylists(groupName: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
+        if (groupName.isNullOrBlank()) return mutableListOf()
+        val out = when {
+            groupName.contains("戏曲") -> OPERA_GENRES.filter { countThemeSongs(it) > 0 }
+                .map { arrayOf<String?>("duoju_theme:$it", it, "0", "0") }
+            countThemeSongs(groupName) > 0 ->
+                listOf(arrayOf<String?>("duoju_theme:$groupName", groupName, "0", "0"))
+            else -> emptyList()
+        }
+        return out.drop(offset).take(limit).toMutableList()
+    }
 
-    fun tagGroupPlaylistCount(groupName: String?): Int = 0
+    fun tagGroupPlaylistCount(groupName: String?): Int = tagGroupPlaylists(groupName, 0, Int.MAX_VALUE).size
 
     fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> = when {
         playlistId.startsWith("duoju_lang:") ->
@@ -920,6 +1059,14 @@ class LocalCatalogDb(private val initialPath: String = "") {
             val cond = categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
             if (cond.isEmpty()) mutableListOf() else query(cond, args.toTypedArray(), orderByHot(), limit, offset)
         }
+        playlistId.startsWith("duoju_theme:") -> {
+            val theme = playlistId.removePrefix("duoju_theme:")
+            val order = if (theme.contains("新歌") || theme.contains("最新")) "rowid DESC" else orderByHot()
+            val args = ArrayList<String>()
+            val cond = themeConditionForPlaylist(playlistId, args)
+            if (cond == null) mutableListOf()
+            else query(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() }, order, limit, offset)
+        }
         playlistId == "duoju_new" -> query(order = "rowid DESC", limit = limit, offset = offset)
         playlistId.isEmpty() || playlistId == "duoju_hot" -> hotSongs(offset, limit)
         else -> mutableListOf()
@@ -927,7 +1074,8 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     private fun knownVirtualPlaylist(playlistId: String): Boolean =
         playlistId.isEmpty() || playlistId == "duoju_hot" || playlistId == "duoju_new" ||
-            playlistId.startsWith("duoju_lang:") || playlistId.startsWith("duoju_cat:")
+            playlistId.startsWith("duoju_lang:") || playlistId.startsWith("duoju_cat:") ||
+            playlistId.startsWith("duoju_theme:")
 
     fun searchSongsInPlaylist(playlistId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> {
         if (!knownVirtualPlaylist(playlistId)) return mutableListOf()
@@ -938,6 +1086,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val scopeCond = when {
             playlistId.startsWith("duoju_lang:") -> languageCondition(playlistId.removePrefix("duoju_lang:"), args)
             playlistId.startsWith("duoju_cat:") -> categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            playlistId.startsWith("duoju_theme:") -> themeConditionForPlaylist(playlistId, args).orEmpty()
             else -> ""
         }
         val where = listOf(cond, scopeCond).filter(String::isNotEmpty).joinToString(" AND ")
@@ -953,6 +1102,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val scopeCond = when {
             playlistId.startsWith("duoju_lang:") -> languageCondition(playlistId.removePrefix("duoju_lang:"), args)
             playlistId.startsWith("duoju_cat:") -> categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            playlistId.startsWith("duoju_theme:") -> themeConditionForPlaylist(playlistId, args).orEmpty()
             else -> ""
         }
         val where = listOf(cond, scopeCond).filter(String::isNotEmpty).joinToString(" AND ")

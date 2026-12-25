@@ -550,6 +550,16 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         }
     }
 
+    /** 按官方歌单/榜单 ID 反查名称，供聚合层把同主题本地歌曲注入该榜单/歌单。 */
+    fun playlistNameById(playlistId: String): String? {
+        compat?.let { return it.playlistNameById(playlistId) }
+        if (playlistId.isEmpty()) return null
+        return rows(
+            "SELECT name FROM playlists WHERE id=? AND deleted_at IS NULL LIMIT 1",
+            arrayOf(playlistId),
+        ) { it.getString(0) }.firstOrNull()
+    }
+
     fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> {
         compat?.let { return it.rankSongs(playlistId, offset, limit) }
         return songsInPlaylist(playlistId, offset, limit)

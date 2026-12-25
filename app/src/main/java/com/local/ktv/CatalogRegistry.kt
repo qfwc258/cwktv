@@ -671,62 +671,64 @@ object CatalogRegistry {
         ) }
 
     /**
-     * 实时搜索首屏快速路径：逐库只取 [limit] 条后合并去重，避免为凑齐合并排序
-     * 而对官方大库执行 MAX_MERGE_ROWS(2000) 全表扫描。
+     * 首屏快速路径通用交错合并：逐库各取 [take] 条后按库 1:1 交错轮询去重。
      *
      * 电视端「搜索点歌」弹窗、手机端搜索与快搜都是逐字触发，之前经由
      * [mergeSongs] 每敲一个字就扫 71 万行（实测 3.5s/次，ARM 盒更慢），
      * 慢查询在 IO 池堆积，用户直观感受为「输入歌手名后一直不出结果」。
      * 首屏只展示前 limit 条，因此每库取 limit 条即可，无需全量合并。
+     *
+     * 关键：不再按 playCount 全局排序。官方库 hot_score 可达 21 亿而本地库仅几千，
+     * 全局排序会让本地歌曲永远沉底，首页搜索/热歌/歌手关键词实际搜不到本地曲库。
+     * 改为与 [mergedSongs] 一致的逐库交错，保证官方 1 条、本地 1 条均衡出现。
      */
+    private fun quickInterleave(
+        cacheKey: CacheKey,
+        take: Int,
+        fetch: (Source) -> MutableList<Song>,
+    ): MutableList<Song> = cached(cacheKey) {
+        val perSource = sources.map { src ->
+            val rows = runCatching { fetch(src) }.getOrDefault(mutableListOf())
+            rows.forEach { if (it.catalogPath == null) it.catalogPath = src.path }
+            rows
+        }
+        val best = LinkedHashMap<String, Song>()
+        val maxRows = perSource.maxOfOrNull { it.size } ?: 0
+        for (row in 0 until maxRows) {
+            for (rows in perSource) {
+                if (row >= rows.size) continue
+                val item = rows[row]
+                val k = songKey(item)
+                if (!best.containsKey(k)) best[k] = item
+                if (best.size >= take) break
+            }
+            if (best.size >= take) break
+        }
+        best.values.take(take).toList()
+    }.toMutableList()
+
     fun searchSongsAnyQuick(keyword: String?, limit: Int = 30): MutableList<Song> = withRead {
         val q = keyword?.trim().orEmpty()
         val take = limit.coerceIn(1, 60)
         if (q.isEmpty()) return@withRead hotSongsQuick(take)
         // 逐字输入常出现回删/重复查询，命中缓存直接返回，免去磁盘 I/O。
-        cached(CacheKey(cacheEpoch, "quick", listOf("any|$q|$take"))) {
-            val perSource = take * 2
-            val best = LinkedHashMap<String, Song>()
-            for (src in sources) {
-                val rows = runCatching {
-                    src.on(
-                        { it.searchSongsAny(q, 0, perSource) },
-                        { it.searchSongsAny(q, 0, perSource) },
-                    )
-                }.getOrDefault(mutableListOf())
-                for (item in rows) {
-                    if (item.catalogPath == null) item.catalogPath = src.path
-                    val k = songKey(item)
-                    val old = best[k]
-                    if (old == null || item.playCount > old.playCount) best[k] = item
-                }
-            }
-            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
-        }.toMutableList()
+        quickInterleave(CacheKey(cacheEpoch, "quick", listOf("any|$q|$take")), take) { src ->
+            src.on(
+                { it.searchSongsAny(q, 0, take) },
+                { it.searchSongsAny(q, 0, take) },
+            )
+        }
     }
 
     /** 热歌首屏快速路径，用途同 [searchSongsAnyQuick]。 */
     fun hotSongsQuick(limit: Int = 30): MutableList<Song> = withRead {
         val take = limit.coerceIn(1, 60)
-        cached(CacheKey(cacheEpoch, "quick", listOf("hot|$take"))) {
-            val perSource = take * 2
-            val best = LinkedHashMap<String, Song>()
-            for (src in sources) {
-                val rows = runCatching {
-                    src.on(
-                        { it.hotSongs(0, perSource) },
-                        { it.hotSongs(0, perSource) },
-                    )
-                }.getOrDefault(mutableListOf())
-                for (item in rows) {
-                    if (item.catalogPath == null) item.catalogPath = src.path
-                    val k = songKey(item)
-                    val old = best[k]
-                    if (old == null || item.playCount > old.playCount) best[k] = item
-                }
-            }
-            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
-        }.toMutableList()
+        quickInterleave(CacheKey(cacheEpoch, "quick", listOf("hot|$take")), take) { src ->
+            src.on(
+                { it.hotSongs(0, take) },
+                { it.hotSongs(0, take) },
+            )
+        }
     }
 
     /** 综合检索（歌名 + 歌手），电视端与手机端默认搜索入口。 */
@@ -749,25 +751,14 @@ object CatalogRegistry {
 
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> =
         if (offset == 0 && limit <= 60) withRead {
-            // 歌手关键词首屏：逐库只取所需条数，避免 2000 行全量合并
+            // 歌手关键词首屏：逐库只取所需条数并按库交错，避免官方热度淹没本地歌手歌曲
             val take = limit.coerceIn(1, 60)
-            val perSource = take * 2
-            val best = LinkedHashMap<String, Song>()
-            for (src in sources) {
-                val rows = runCatching {
-                    src.on(
-                        { it.searchSongsBySingerKeyword(keyword, 0, perSource) },
-                        { it.searchSongsBySingerKeyword(keyword, 0, perSource) },
-                    )
-                }.getOrDefault(mutableListOf())
-                for (item in rows) {
-                    if (item.catalogPath == null) item.catalogPath = src.path
-                    val k = songKey(item)
-                    val old = best[k]
-                    if (old == null || item.playCount > old.playCount) best[k] = item
-                }
+            quickInterleave(CacheKey(cacheEpoch, "quick", listOf("singerKw|$keyword|$take")), take) { src ->
+                src.on(
+                    { it.searchSongsBySingerKeyword(keyword, 0, take) },
+                    { it.searchSongsBySingerKeyword(keyword, 0, take) },
+                )
             }
-            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
         } else {
             mergeSongs(offset, limit, "searchSongsBySingerKeyword|$keyword") { src -> src.on(
                 { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
@@ -961,24 +952,57 @@ object CatalogRegistry {
             { it.playlists(0, MAX_MERGE_ROWS) }, { it.playlists(0, MAX_MERGE_ROWS) },
         ) }
 
+    /**
+     * 本地曲库在「官方榜单/歌单 ID」下应贡献的歌曲。
+     * 本地虚拟 ID（duoju_*）直接用本库数据；官方 ID 则反查官方歌单名，
+     * 按主题（新歌榜/热歌榜/戏曲/广场舞/语种…）取本地同主题歌曲注入，
+     * 与官方结果在 [mergedSongs] 中按 1:1 交错，解决「排行榜与首页各入口无本地内容」。
+     */
+    private fun localPlaylistSongs(
+        local: LocalCatalogDb,
+        playlistId: String,
+        keyword: String?,
+        maxRows: Int,
+    ): MutableList<Song> {
+        val q = keyword?.trim().orEmpty()
+        if (playlistId.isEmpty() || playlistId.startsWith("duoju_")) {
+            return if (q.isEmpty()) local.songsInPlaylist(playlistId, 0, maxRows)
+            else local.searchSongsInPlaylist(playlistId, keyword, 0, maxRows)
+        }
+        val theme = runCatching { official?.playlistNameById(playlistId) }.getOrNull().orEmpty()
+        if (theme.isEmpty()) return mutableListOf()
+        return if (q.isEmpty()) local.themeSongs(theme, 0, maxRows)
+        else local.searchThemeSongs(theme, keyword, 0, maxRows)
+    }
+
     fun rankPlaylists(): MutableList<Array<String?>> = withRead {
         mergedRows("rankPlaylists") { src -> src.on({ it.rankPlaylists() }, { it.rankPlaylists() }) }.toMutableList()
+    }
+
+    /** 官方歌单/榜单 ID → 名称（供 MuseDatabase 委托；仅查官方引擎，不递归）。 */
+    fun playlistNameById(playlistId: String): String? = withRead {
+        runCatching { official?.playlistNameById(playlistId) }.getOrNull()
     }
 
     fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "rankSongs|$playlistId") { src -> src.on(
             { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
-            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, null, MAX_MERGE_ROWS) },
         ) }
 
     fun rankSongCount(playlistId: String): Int = withRead {
         mergedSongs("rankSongs|$playlistId") { src -> src.on(
             { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
-            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, null, MAX_MERGE_ROWS) },
         ) }.size
     }
 
-    fun playlistSongCount(playlistId: String): Int = rankSongCount(playlistId)
+    fun playlistSongCount(playlistId: String): Int = withRead {
+        mergedSongs("songsInPlaylist|$playlistId") { src -> src.on(
+            { it.songsInPlaylist(playlistId, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, null, MAX_MERGE_ROWS) },
+        ) }.size
+    }
 
     fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
         mergeRows(offset, limit, "categoryPlaylists|$keyword") { src -> src.on(
@@ -1009,19 +1033,19 @@ object CatalogRegistry {
     fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "songsInPlaylist|$playlistId") { src -> src.on(
             { it.songsInPlaylist(playlistId, 0, MAX_MERGE_ROWS) },
-            { it.songsInPlaylist(playlistId, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, null, MAX_MERGE_ROWS) },
         ) }
 
     fun searchSongsInPlaylist(playlistId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "searchSongsInPlaylist|$playlistId|$keyword") { src -> src.on(
             { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
-            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, keyword, MAX_MERGE_ROWS) },
         ) }
 
     fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int = withRead {
         mergedSongs("searchSongsInPlaylist|$playlistId|$keyword") { src -> src.on(
             { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
-            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
+            { localPlaylistSongs(it, playlistId, keyword, MAX_MERGE_ROWS) },
         ) }.size
     }
 

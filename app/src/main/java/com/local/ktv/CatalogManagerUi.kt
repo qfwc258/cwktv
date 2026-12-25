@@ -4,38 +4,47 @@ import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
- * 持久化的曲库管理与更换界面。
+ * 多曲库管理与更换界面。
  *
- * 用户首次通过引导卡选择曲库后，仍可随时从「设置 → 数据设置 → 本地曲库管理」
- * 重新选择任意 .db 文件、切换历史曲库、重新扫描或切回官方 Muse 曲库；
- * 选择结果由 [LocalCatalogDb] 持久化，重启后自动恢复。
+ * 支持官方 Muse 曲库与任意多个本地 .db 同时勾选启用（跨库合并检索），
+ * 可随时添加、移除、切换启用状态、在线下载、重新扫描或恢复默认。
+ * 选择结果由 [CatalogRegistry] 持久化，重启后自动恢复。
  */
 object CatalogManagerUi {
 
     private val GOLD = Color.rgb(255, 213, 106)
     private val TEXT = Color.rgb(240, 232, 250)
     private val DIM = Color.rgb(180, 165, 200)
+    private val RED = Color.rgb(255, 140, 140)
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
 
     fun buildManagerDialog(
         context: Context,
-        onSwitch: (String) -> Unit,
-        onPickFile: () -> Unit,
+        onToggle: (String, Boolean) -> Unit,
+        onAdd: () -> Unit,
+        onSafPick: () -> Unit,
+        onRemove: (String) -> Unit,
         onScanList: () -> Unit,
         onDownloadMuse: () -> Unit,
         onDownloadDuoju: () -> Unit,
+        onCancelDownload: () -> Unit,
         onRescan: () -> Unit,
         onReset: () -> Unit,
+        downloading: Boolean,
     ): AlertDialog {
         val scroll = ScrollView(context)
         val box = LinearLayout(context).apply {
@@ -43,52 +52,64 @@ object CatalogManagerUi {
             setPadding(dp(context, 18), dp(context, 14), dp(context, 18), dp(context, 10))
         }
         scroll.addView(box)
+        var dialogRef: AlertDialog? = null
 
-        box.addView(title(context, "曲库管理 · 选择 / 更换"))
-        box.addView(
-            info(context, LocalCatalogDb.selectionSummary(), GOLD).apply {
-                setPadding(0, dp(context, 6), 0, dp(context, 4))
-            },
-        )
-        box.addView(
-            info(
-                context,
-                "选择结果会自动保存，重启后继续使用；随时可更换为其他曲库。",
-                DIM,
-                12f,
-            ),
-        )
+        box.addView(title(context, "曲库管理 · 多库并用", 17f))
+        box.addView(info(context, CatalogRegistry.selectionSummary(), GOLD).apply {
+            setPadding(0, dp(context, 6), 0, dp(context, 2))
+        })
+        box.addView(info(context, "勾选多个曲库可同时生效，搜歌/歌星/排行自动跨库合并；选择会持久保存。", DIM, 12f))
 
-        val recent = LocalCatalogDb.recentCatalogs()
-        if (recent.isNotEmpty()) {
-            box.addView(title(context, "最近使用（点击切换）", 14f))
-            val active = LocalCatalogDb.activePath()
-            for ((name, path) in recent) {
-                val mark = if (path == active) "✓ " else ""
-                box.addView(
-                    action(context, "${mark}$name\n$path", highlight = path == active) {
-                        onSwitch(path)
+        box.addView(title(context, "已添加曲库（点行切换启用）", 14f))
+        val catalogs = CatalogRegistry.catalogs()
+        if (catalogs.isEmpty()) {
+            box.addView(info(context, "暂无曲库，请先下载或选择本地文件", DIM, 13f))
+        }
+        for (item in catalogs) {
+            val mark = if (item.enabled) "☑" else "☐"
+            val state = if (!item.available) "（文件不可用）" else "（${item.songCount} 首）"
+            val label = "$mark  ${item.name}  $state\n${item.path}"
+            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(
+                action(context, label, highlight = item.enabled && item.available) {
+                    dialogRef?.dismiss()
+                    onToggle(item.path, !item.enabled)
+                },
+                LinearLayout.LayoutParams(0, -2, 1f),
+            )
+            if (item.kind == "local") {
+                row.addView(
+                    action(context, "移除", color = RED) {
+                        dialogRef?.dismiss()
+                        onRemove(item.path)
                     },
+                    LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(context, 8) },
                 )
             }
+            box.addView(row, LinearLayout.LayoutParams(-1, -2))
         }
 
         box.addView(title(context, "曲库操作", 14f))
-        box.addView(action(context, "选择曲库文件（.db / .sqlite）") { onPickFile() })
-        box.addView(action(context, "扫描结果列表（选择其他曲库）") { onScanList() })
-        box.addView(action(context, "下载官方曲库（Muse）") { onDownloadMuse() })
-        box.addView(action(context, "下载多聚曲库") { onDownloadDuoju() })
-        box.addView(action(context, "重新扫描曲库") { onRescan() })
-        box.addView(action(context, "重置为官方 Muse 曲库") { onReset() })
+        box.addView(action(context, "选择曲库文件（.db / .sqlite，添加并启用）") { dialogRef?.dismiss(); onAdd() })
+        box.addView(action(context, "从系统文件管理器选择（SAF，免存储权限）") { dialogRef?.dismiss(); onSafPick() })
+        box.addView(action(context, "扫描结果列表（添加其他曲库）") { dialogRef?.dismiss(); onScanList() })
+        box.addView(action(context, "下载官方曲库（Muse）", enabled = !downloading) { dialogRef?.dismiss(); onDownloadMuse() })
+        box.addView(action(context, "下载多聚曲库", enabled = !downloading) { dialogRef?.dismiss(); onDownloadDuoju() })
+        if (downloading) {
+            box.addView(action(context, "取消当前下载", color = RED) { dialogRef?.dismiss(); onCancelDownload() })
+        }
+        box.addView(action(context, "重新扫描曲库", enabled = !downloading) { dialogRef?.dismiss(); onRescan() })
+        box.addView(action(context, "重置为仅官方 Muse 曲库", enabled = !downloading) { dialogRef?.dismiss(); onReset() })
 
-        return AlertDialog.Builder(context)
+        dialogRef = AlertDialog.Builder(context)
             .setTitle("本地曲库管理")
             .setView(scroll)
             .setNegativeButton("关闭", null)
             .create()
+        return dialogRef!!
     }
 
-    /** 弹窗式文件浏览器：不依赖已废弃的 buildShell 页面容器。 */
+    /** 弹窗式文件浏览器：IO 线程读取目录，不阻塞主线程；不依赖已废弃的 buildShell。 */
     fun buildFilePickerDialog(
         context: Context,
         startDir: String,
@@ -103,29 +124,33 @@ object CatalogManagerUi {
         scroll.addView(box)
         var dir = File(startDir).takeIf { it.isDirectory } ?: File("/storage/emulated/0")
         var dialogRef: AlertDialog? = null
+        var generation = 0
+        var loader: () -> Unit = {}
 
-        fun render() {
+        fun render(entries: List<File>, loading: Boolean) {
             box.removeAllViews()
             box.addView(title(context, "选择曲库文件", 15f))
             val pathText = info(context, dir.absolutePath, DIM, 12f)
             pathText.ellipsize = TextUtils.TruncateAt.MIDDLE
             pathText.maxLines = 1
             box.addView(pathText)
-
             val parent = dir.parentFile
             if (parent != null && parent.isDirectory) {
                 box.addView(action(context, "⬆ 上一级  ${parent.name}") {
                     dir = parent
-                    render()
+                    loader()
                 })
             }
-            box.addView(action(context, "↩ 返回曲库管理") { onBack() })
-
-            val entries = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
-                .filter { it.isDirectory || LocalCatalogDb.isDbFile(it) }
-                .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
+            box.addView(action(context, "↩ 返回曲库管理") {
+                dialogRef?.dismiss()
+                onBack()
+            })
+            if (loading) {
+                box.addView(info(context, "正在读取目录…", DIM, 13f))
+                return
+            }
             if (entries.isEmpty()) {
-                box.addView(info(context, "当前目录没有可选曲库文件", DIM, 13f))
+                box.addView(info(context, "当前目录没有可选曲库文件（.db / .sqlite）", DIM, 13f))
             }
             for (f in entries) {
                 val label = if (f.isDirectory) {
@@ -136,7 +161,7 @@ object CatalogManagerUi {
                 box.addView(action(context, label) {
                     if (f.isDirectory) {
                         dir = f
-                        render()
+                        loader()
                     } else {
                         dialogRef?.dismiss()
                         onPicked(f)
@@ -144,16 +169,30 @@ object CatalogManagerUi {
                 })
             }
         }
-        render()
+
+        loader = {
+            val token = ++generation
+            render(emptyList(), loading = true)
+            val target = dir
+            io.execute {
+                val entries = runCatching { target.listFiles() }.getOrDefault(emptyArray())
+                    .filter { it.isDirectory || LocalCatalogDb.isDbFile(it) }
+                    .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
+                main.post {
+                    if (token == generation && dialogRef?.isShowing == true) render(entries, loading = false)
+                }
+            }
+        }
+        loader()
         dialogRef = AlertDialog.Builder(context)
             .setTitle("选择曲库文件")
             .setView(scroll)
             .setNegativeButton("关闭", null)
             .create()
-        return dialogRef
+        return dialogRef!!
     }
 
-    /** 扫描结果列表：列出所有可识别曲库与历史曲库，点击即切换并持久化。 */
+    /** 扫描结果列表：列出所有可识别曲库与历史曲库，点击即添加并启用。 */
     fun buildScanListDialog(
         context: Context,
         onPicked: (File) -> Unit,
@@ -166,37 +205,45 @@ object CatalogManagerUi {
         }
         scroll.addView(box)
         box.addView(title(context, "可用曲库列表", 15f))
-        box.addView(action(context, "↩ 返回曲库管理") { onBack() })
-
-        val found = LinkedHashMap<String, File>()
-        runCatching { LocalCatalogDb.scanCandidates() }
-            .getOrDefault(emptyList())
-            .forEach { found[it.absolutePath] = it }
-        LocalCatalogDb.recentCatalogs().forEach { (_, path) ->
-            val f = File(path)
-            if (f.isFile && !found.containsKey(path)) found[path] = f
-        }
-        val active = LocalCatalogDb.activePath()
         var dialogRef: AlertDialog? = null
-        if (found.isEmpty()) {
-            box.addView(info(context, "未扫描到可用曲库，请放置 song.db 或使用「选择曲库文件」", DIM, 13f))
-        }
-        for (f in found.values) {
-            val mark = if (f.absolutePath == active) "✓ " else ""
-            box.addView(
-                action(context, "${mark}${f.name}  ${LocalCatalogDb.formatSize(f)}\n${f.absolutePath}",
-                    highlight = f.absolutePath == active) {
-                    dialogRef?.dismiss()
-                    onPicked(f)
-                },
-            )
+        box.addView(action(context, "↩ 返回曲库管理") {
+            dialogRef?.dismiss()
+            onBack()
+        })
+        val active = CatalogRegistry.activePath()
+        io.execute {
+            val found = LinkedHashMap<String, File>()
+            runCatching { LocalCatalogDb.scanCandidates() }
+                .getOrDefault(emptyList())
+                .forEach { found[it.absolutePath] = it }
+            LocalCatalogDb.recentCatalogs().forEach { (_, path) ->
+                val f = File(path)
+                if (f.isFile && !found.containsKey(path)) found[path] = f
+            }
+            val list = found.values.toList()
+            main.post {
+                if (dialogRef?.isShowing != true) return@post
+                if (list.isEmpty()) {
+                    box.addView(info(context, "未扫描到可用曲库，请放置 song.db 或使用「选择曲库文件」", DIM, 13f))
+                }
+                for (f in list) {
+                    val mark = if (f.absolutePath == active) "✓ " else "+ "
+                    box.addView(
+                        action(context, "${mark}${f.name}  ${LocalCatalogDb.formatSize(f)}\n${f.absolutePath}",
+                            highlight = f.absolutePath == active) {
+                            dialogRef?.dismiss()
+                            onPicked(f)
+                        },
+                    )
+                }
+            }
         }
         dialogRef = AlertDialog.Builder(context)
             .setTitle("扫描结果")
             .setView(scroll)
             .setNegativeButton("关闭", null)
             .create()
-        return dialogRef
+        return dialogRef!!
     }
 
     private fun title(context: Context, text: String, sp: Float = 16f): TextView =
@@ -218,10 +265,12 @@ object CatalogManagerUi {
         context: Context,
         text: String,
         highlight: Boolean = false,
+        enabled: Boolean = true,
+        color: Int = if (highlight) GOLD else TEXT,
         onClick: () -> Unit,
     ): TextView = TextView(context).apply {
         this.text = text
-        setTextColor(if (highlight) GOLD else TEXT)
+        setTextColor(if (enabled) color else DIM)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
         setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10))
@@ -230,9 +279,10 @@ object CatalogManagerUi {
             setColor(if (highlight) Color.rgb(62, 40, 92) else Color.rgb(38, 26, 58))
             setStroke(dp(context, 1), Color.rgb(96, 70, 130))
         }
+        isEnabled = enabled
         setOnClickListener { onClick() }
-        isClickable = true
-        isFocusable = true
+        isClickable = enabled
+        isFocusable = enabled
         TvFocusStyler.suppressFill(this)
     }
 

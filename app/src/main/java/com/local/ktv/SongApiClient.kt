@@ -58,8 +58,8 @@ object SongApiClient {
             return fetchFromDb(musicno)
         }
         // 多聚本地曲库模式：按编号走多聚内置解析，不走麦动官方 Muse 源。
-        if (LocalCatalogDb.isOpen()) {
-            LocalCatalogDb.resolveByNumber(musicno)?.takeIf(String::isNotEmpty)?.let { return it }
+        if (CatalogRegistry.isOpen()) {
+            CatalogRegistry.resolveByNumber(null, musicno)?.takeIf(String::isNotEmpty)?.let { return it }
         }
         val bridge = bridge ?: return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。

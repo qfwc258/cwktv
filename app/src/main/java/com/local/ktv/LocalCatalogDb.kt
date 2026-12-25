@@ -40,7 +40,7 @@ import kotlin.math.min
  * 与官方 Muse 曲库的关系：本引擎只接管用户通过「选择曲库文件 / 下载曲库 /
  * 重新扫描曲库」显式选中的外部曲库；点「重置曲库」即可回到官方 Muse 曲库。
  */
-object LocalCatalogDb {
+
     private const val TAG = "LocalCatalogDb"
     private const val PREF_NAME = "duoju_local_catalog"
     private const val KEY_PATH = "db_path"
@@ -61,7 +61,7 @@ object LocalCatalogDb {
     private const val VAL_KEY = "wojiubugaosunimenglalisadeyauoei"
     private const val VAL_IV = "nglalisadeyanlei"
 
-    val URL_COLS = arrayOf(
+internal val URL_COLS = arrayOf(
         "url", "play_url", "playurl", "song_url", "mv_url", "video_url", "media_url", "ktv_url",
         "download_url", "link", "href", "address", "src", "source", "file_url", "file_path",
         "filepath", "local_path", "file", "filename", "path",
@@ -79,8 +79,11 @@ object LocalCatalogDb {
     private val URL_CACHE = HashMap<Long, String>()
     private val URL_CACHE_EXP = HashMap<Long, Long>()
     private val JSON_DATA = Regex("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-    @Volatile private var valCache = ""
-    @Volatile private var valExp = 0L
+
+class LocalCatalogDb(private val initialPath: String = "") {
+    init {
+        if (initialPath.isNotEmpty()) runCatching { tryOpen(File(initialPath), "registry") }
+    }
 
     @Volatile private var database: SQLiteDatabase? = null
     @Volatile private var dbPath: String = ""
@@ -95,120 +98,6 @@ object LocalCatalogDb {
     private val categoryTypeIds = HashMap<String, MutableList<String>>()
     private val categoryNameById = HashMap<String, String>()
     private val categoryListCache = ArrayList<String>()
-
-    /** 内部统一存放导入/下载得到的曲库文件。 */
-    val managedDir: File get() = File(AppPaths.databaseDir, "duoju")
-    val managedDbFile: File get() = File(managedDir, "song.db")
-
-    private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
-        ?: throw IllegalStateException("应用尚未初始化")
-
-    private fun prefs(): SharedPreferences =
-        ctx().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-
-    /** 持久化当前选中的曲库，并写入最近使用列表，方便日后随时切换/更换。 */
-    private fun persistSelection(file: File, source: String) {
-        val name = file.name
-        try {
-            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
-            val cleaned = JSONArray()
-            cleaned.put(JSONObject().put("path", file.absolutePath).put("name", name))
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val p = item.optString("path", "")
-                if (p.isEmpty() || p == file.absolutePath || !File(p).isFile) continue
-                cleaned.put(JSONObject().put("path", p).put("name", item.optString("name", File(p).name)))
-                if (cleaned.length() >= 8) break
-            }
-            prefs().edit()
-                .putString(KEY_PATH, file.absolutePath)
-                .putString(KEY_NAME, name)
-                .putString(KEY_SOURCE, source)
-                .putBoolean(KEY_RESET, false)
-                .putString(KEY_HISTORY, cleaned.toString())
-                .apply()
-        } catch (e: Exception) {
-            Log.w(TAG, "persistSelection failed", e)
-            prefs().edit()
-                .putString(KEY_PATH, file.absolutePath)
-                .putString(KEY_NAME, name)
-                .putString(KEY_SOURCE, source)
-                .putBoolean(KEY_RESET, false)
-                .apply()
-        }
-    }
-
-    /** 最近选择过的曲库（名称 → 路径），按最近使用顺序，仅返回目前仍存在的文件。 */
-    fun recentCatalogs(): List<Pair<String, String>> {
-        val out = LinkedHashMap<String, String>()
-        val current = prefs().getString(KEY_PATH, "").orEmpty()
-        if (current.isNotEmpty() && File(current).isFile) {
-            out[current] = prefs().getString(KEY_NAME, "").orEmpty().ifBlank { File(current).name }
-        }
-        runCatching {
-            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val p = item.optString("path", "")
-                if (p.isNotEmpty() && File(p).isFile && !out.containsKey(p)) {
-                    out[p] = item.optString("name", File(p).name)
-                }
-            }
-        }
-        return out.map { (path, name) -> name to path }
-    }
-
-    // ────────────────────── 曲库识别 / 校验 ──────────────────────
-
-    private fun detectTable(db: SQLiteDatabase): String {
-        val tables = ArrayList<String>()
-        runCatching {
-            db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
-                while (c.moveToNext()) tables.add(c.getString(0))
-            }
-        }
-        for (prefix in PREFERRED_TABLES) {
-            for (t in tables) if (t.equals(prefix, ignoreCase = true)) return t
-        }
-        for (t in tables) {
-            if (t.startsWith("sqlite_") || t.equals("singer", true) || t.equals("song_type", true)) continue
-            val hasName = runCatching {
-                db.rawQuery("PRAGMA table_info(\"${t.replace("\"", "")}\")", null).use { c ->
-                    var hit = false
-                    while (c.moveToNext()) {
-                        val n = c.getString(1).lowercase(Locale.ROOT)
-                        if (n == "name" || n == "title" || n == "song_name") hit = true
-                    }
-                    hit
-                }
-            }.getOrDefault(false)
-            if (hasName) return t
-        }
-        return ""
-    }
-
-    /** 返回曲库歌曲数；不可识别返回 -1。 */
-    @JvmStatic
-    fun validateDb(file: File?): Long {
-        if (file == null || !file.isFile || file.length() < 1024) return -1L
-        var db: SQLiteDatabase? = null
-        return try {
-            db = SQLiteDatabase.openDatabase(
-                file.absolutePath, null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-            )
-            val table = detectTable(db)
-            if (table.isEmpty()) return -1L
-            db.rawQuery("SELECT COUNT(*) FROM \"${table.replace("\"", "")}\"", null).use { c ->
-                if (c.moveToFirst()) c.getLong(0) else 0L
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "validateDb failed: ${file.absolutePath}", e)
-            -1L
-        } finally {
-            runCatching { db?.close() }
-        }
-    }
 
     private fun tryOpen(file: File, source: String = "pick"): Boolean {
         if (!file.isFile || file.length() < 1024) return false
@@ -231,7 +120,7 @@ object LocalCatalogDb {
                 loadColsLocked()
                 resetCachesLocked()
             }
-            persistSelection(file, source)
+            recordHistory(file, source)
             true
         }.onFailure { Log.w(TAG, "tryOpen failed: ${file.absolutePath}", it) }.getOrDefault(false)
     }
@@ -263,6 +152,28 @@ object LocalCatalogDb {
     fun currentTable(): String = songTable
     fun activePath(): String = dbPath
     fun isOpen(): Boolean = synchronized(this) { database?.isOpen == true }
+
+    /** 关闭当前单库实例（多库注册表关闭时调用）。 */
+    fun close() {
+        synchronized(this) {
+            runCatching { database?.close() }
+            database = null
+            dbPath = ""
+            songTable = "song"
+            cols.clear()
+            resetCachesLocked()
+        }
+    }
+
+    /** 读取按编号解析的播放地址缓存。 */
+    fun cachedUrl(num: Long): String? {
+        val now = System.currentTimeMillis()
+        synchronized(URL_CACHE) {
+            val cached = URL_CACHE[num] ?: return null
+            val exp = URL_CACHE_EXP[num] ?: return null
+            return cached.takeIf { now < exp }
+        }
+    }
 
     fun urlFields(): List<String> {
         synchronized(this) { return URL_COLS.filter { cols.containsKey(it) }.mapNotNull { cols[it] } }
@@ -317,7 +228,7 @@ object LocalCatalogDb {
         val count = validateDb(file)
         if (count < 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${file.name}")
         if (isOpen() && file.absolutePath == dbPath) {
-            persistSelection(file, source)
+            recordHistory(file, source)
             return "$dbPath（表 $songTable，$count 首）"
         }
         if (!tryOpen(file, source)) throw IOException("打开歌曲库失败（权限或文件损坏）：${file.absolutePath}")
@@ -374,46 +285,6 @@ object LocalCatalogDb {
         return "曲库就绪：" + useDbPath(dest.absolutePath, "import")
     }
 
-    /** 扫描常见位置的浅层目录，找出可识别的歌曲库 db，按修改时间倒序。 */
-    fun scanCandidates(): List<File> {
-        val found = LinkedHashMap<String, File>()
-        val dirs = arrayOf(
-            "/storage/emulated/0/Download", "/storage/emulated/0/Downloads",
-            "/storage/emulated/0/Documents", "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
-            "/storage/emulated/0/KTV/database", "/storage/emulated/0", "/sdcard/Download", "/sdcard",
-        )
-        for (p in dirs) scanDir(File(p), 0, found)
-        val files = runCatching { ctx().filesDir }.getOrNull()
-        if (files != null) {
-            scanDir(files, 0, found)
-            files.parentFile?.let { scanDir(File(it, "files"), 0, found) }
-        }
-        scanDir(AppPaths.databaseDir, 0, found)
-        scanDir(managedDir, 0, found)
-        val out = ArrayList<File>()
-        for (f in found.values) if (validateDb(f) > 0) out.add(f)
-        out.sortByDescending { it.lastModified() }
-        return out
-    }
-
-    private fun scanDir(dir: File, depth: Int, found: MutableMap<String, File>) {
-        if (depth > 2 || found.size > 200) return
-        val list = runCatching { dir.listFiles() }.getOrNull() ?: return
-        for (f in list) {
-            val n = f.name.lowercase(Locale.ROOT)
-            if (f.isDirectory) {
-                if (!n.startsWith(".") && n != "android") scanDir(f, depth + 1, found)
-            } else if (n.endsWith(".db") || n.endsWith(".sqlite") || n.endsWith(".sqlite3")) {
-                found[f.absolutePath] = f
-            }
-        }
-    }
-
-    /**
-     * 重新扫描曲库：优先恢复用户已持久化的选择（重扫不静默改掉用户选中的库），
-     * 仅当该库不存在或损坏时，才从常见目录自动寻找最新可用曲库。
-     */
-    @Synchronized
     fun rescanDb(): String {
         synchronized(this) {
             database?.close()
@@ -473,284 +344,6 @@ object LocalCatalogDb {
 
     // ────────────────────── 官方曲库下载 ──────────────────────
 
-    @Throws(Exception::class)
-    fun fetchOfficialDbMeta(): Array<String> {
-        var last: Exception? = null
-        for (base in DB_BASES) {
-            try {
-                val resp = httpPost(base + DB_API, "{}", true)
-                val o = JSONObject(resp)
-                if (o.optInt("statusCode", 0) != 1) throw IOException("曲库接口返回异常")
-                val d = o.optJSONObject("data")
-                val url = d?.optString("url", "")?.trim().orEmpty()
-                if (url.isEmpty()) throw IOException("曲库接口无 url 返回")
-                val ver = d.optString("versionName", "").trim()
-                return arrayOf(ver.ifEmpty { "最新版" }, url)
-            } catch (e: Exception) {
-                last = e
-            }
-        }
-        throw last ?: IOException("曲库接口无响应")
-    }
-
-    /** 断点续传下载官方曲库并替换当前外部曲库。 */
-    @Synchronized
-    @Throws(Exception::class)
-    fun downloadDb(url: String, progress: ((String) -> Unit)? = null): String {
-        managedDir.mkdirs()
-        val part = File(managedDir, "song.db.part")
-        val dest = managedDbFile
-        var have = if (part.isFile) part.length() else 0L
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 12_000
-        conn.readTimeout = 30_000
-        conn.setRequestProperty("User-Agent", UA)
-        if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
-        val code: Int
-        try {
-            code = conn.responseCode
-            if (code != 200 && code != 206) throw IOException("下载失败 HTTP $code")
-            if (code == 200) have = 0L
-            val total = conn.getHeaderFieldLong("Content-Length", -1L) + have
-            conn.inputStream.use { input ->
-                FileOutputStream(part, have > 0).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = have
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        done += n
-                        if (progress != null) {
-                            progress("下载曲库 ${done / 1048576}MB" +
-                                (if (total > 0) " / ${total / 1048576}MB" else ""))
-                        }
-                    }
-                }
-            }
-        } finally {
-            runCatching { conn.disconnect() }
-        }
-        val count = validateDb(part)
-        if (count <= 0) {
-            part.delete()
-            throw IOException("下载文件不是可识别的歌曲库（无 song 等歌曲表数据）")
-        }
-        synchronized(this) {
-            database?.close()
-            database = null
-            dbPath = ""
-        }
-        if (dest.exists()) dest.delete()
-        if (!part.renameTo(dest)) throw IOException("曲库落盘失败")
-        return "曲库就绪：" + useDbPath(dest.absolutePath, "download")
-    }
-
-    // ────────────────────── 播放取址 ──────────────────────
-
-    /** 曲库行内的直链 / 本地媒体路径解析。 */
-    @JvmStatic
-    fun directUrlFromRow(raw: String?): String {
-        var v = raw?.trim().orEmpty()
-        if (v.isEmpty()) return ""
-        if (v.startsWith("{") || v.startsWith("[")) {
-            runCatching {
-                val url = findUrlInJson(if (v.startsWith("{")) JSONObject(v) else JSONArray(v))
-                if (!url.isNullOrEmpty()) v = url
-            }
-        }
-        for (part in v.split(Regex("[;|]+"))) {
-            val p = part.trim().trim('"')
-            if (p.startsWith("http://") || p.startsWith("https://") || p.startsWith("content://")) return p
-            if (p.startsWith("file://")) return p
-            if (p.startsWith("/") && File(p).isFile()) return "file://$p"
-        }
-        val p = v.replace('\\', '/')
-        for (base in localDirs()) {
-            val f = File(base, p)
-            if (f.isFile) return "file://${f.absolutePath}"
-        }
-        return ""
-    }
-
-    private fun findUrlInJson(o: Any?): String? {
-        if (o is JSONObject) {
-            val it = o.keys()
-            while (it.hasNext()) {
-                val k = it.next()
-                val v = o.opt(k)
-                if (v is String && (v.startsWith("http") &&
-                        (k.lowercase(Locale.ROOT).contains("url") ||
-                            v.contains(".mkv") || v.contains(".mp4")))) return v
-                findUrlInJson(v)?.let { return it }
-            }
-        } else if (o is JSONArray) {
-            for (i in 0 until o.length()) findUrlInJson(o.opt(i))?.let { return it }
-        }
-        return null
-    }
-
-    private fun localDirs(): List<File> {
-        val out = LinkedHashMap<String, File>()
-        dbPath.takeIf(String::isNotEmpty)?.let { File(it).parentFile?.let { p -> out[p.absolutePath] = p } }
-        arrayOf(
-            "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
-            "/storage/emulated/0/Download/ktv", "/storage/emulated/0/Download/KTV",
-            "/storage/emulated/0/Movies/ktv", "/storage/emulated/0/Music/ktv",
-            "/storage/emulated/0/Download", "/storage/emulated/0",
-        ).forEach { out[it] = File(it) }
-        runCatching { ctx().filesDir.absolutePath.let { out[it] = File(it) } }
-        return out.values.toList()
-    }
-
-    /**
-     * 按歌曲编号取播放地址；供 [Song.getDownloadUrl] 在外部曲库模式下调用。
-     * 仅对外部曲库模式生效，避免干扰官方 Muse 曲库取址。
-     */
-    @JvmStatic
-    fun resolveByNumber(number: String?): String? {
-        if (!isOpen()) return null
-        val num = number?.trim()?.toLongOrNull() ?: return null
-        if (num < 0) return null
-        return runCatching { builtinPlayUrl(num) }.onFailure {
-            Log.w(TAG, "builtinPlayUrl failed: $num", it)
-        }.getOrNull()
-    }
-
-    private fun builtinPlayUrl(num: Long): String {
-        val now = System.currentTimeMillis()
-        synchronized(URL_CACHE) {
-            val cached = URL_CACHE[num]
-            val exp = URL_CACHE_EXP[num]
-            if (cached != null && exp != null && now < exp) return cached
-        }
-        var lastErr = ""
-        repeat(2) {
-            try {
-                val resp = httpPost(PLAY_URL, aesEcb(true, "{\"number\":$num}"), true).trim()
-                    .let { if (it.startsWith("\"") && it.endsWith("\"") && it.length >= 2) it.substring(1, it.length - 1) else it }
-                val plain = aesEcb(false, resp)
-                val data = JSON_DATA.find(plain)?.groupValues?.getOrNull(1)?.let { unescapeJson(it) }.orEmpty()
-                if (data.startsWith("http")) {
-                    synchronized(URL_CACHE) {
-                        URL_CACHE[num] = data
-                        URL_CACHE_EXP[num] = System.currentTimeMillis() + 600_000L
-                    }
-                    return data
-                }
-                lastErr = plain.take(120)
-            } catch (t: Throwable) {
-                lastErr = t.toString()
-            }
-            resetValidator()
-        }
-        throw IOException("内置播放解析失败：$lastErr")
-    }
-
-    private fun unescapeJson(str: String): String {
-        if (!str.contains('\\')) return str
-        val sb = StringBuilder(str.length)
-        var i = 0
-        while (i < str.length) {
-            val ch = str[i]
-            if (ch != '\\' || i + 1 >= str.length) {
-                sb.append(ch); i++; continue
-            }
-            when (val nx = str[i + 1]) {
-                'b' -> sb.append('\b')
-                'f' -> sb.append('\u000C')
-                'n' -> sb.append('\n')
-                'r' -> sb.append('\r')
-                't' -> sb.append('\t')
-                'u' -> {
-                    if (i + 5 < str.length) {
-                        runCatching { sb.append(Integer.parseInt(str.substring(i + 2, i + 6), 16).toChar()) }
-                            .onFailure { sb.append("\\u") }
-                        i += 5
-                    } else {
-                        sb.append("\\u")
-                        i++
-                    }
-                }
-                else -> sb.append(nx)
-            }
-            i++
-        }
-        return sb.toString()
-    }
-
-    // ────────────────────── 官方接口签名 ──────────────────────
-
-    private fun md5Hex(str: String): String {
-        val digest = MessageDigest.getInstance("MD5").digest(str.toByteArray(StandardCharsets.UTF_8))
-        return digest.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 255) }
-    }
-
-    private fun resetValidator() {
-        synchronized(VAL_LOCK) { valCache = ""; valExp = 0L }
-    }
-
-    private fun validator(): String {
-        synchronized(VAL_LOCK) {
-            val now = System.currentTimeMillis()
-            if (valCache.isNotEmpty() && now < valExp) return valCache
-            try {
-                val ts = now.toString()
-                val sign = md5Hex(md5Hex(VAL_SN + VAL_MAC + ts + VAL_SALT + VAL_SECRET) + VAL_MAC + VAL_SN)
-                val json = "{\"mac\":\"$VAL_MAC\",\"sign\":\"$sign\",\"sn\":\"$VAL_SN\"," +
-                    "\"timestamp\":\"$ts\",\"status\":\"success\"}"
-                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                cipher.init(
-                    Cipher.ENCRYPT_MODE,
-                    SecretKeySpec(VAL_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
-                    IvParameterSpec(VAL_IV.toByteArray(StandardCharsets.UTF_8)),
-                )
-                valCache = Base64.encodeToString(cipher.doFinal(json.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
-                valExp = now + 150_000L
-            } catch (t: Throwable) {
-                valCache = ""; valExp = 0L
-            }
-            return valCache
-        }
-    }
-
-    private fun aesEcb(encrypt: Boolean, data: String): String {
-        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-        cipher.init(
-            if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,
-            SecretKeySpec(AES_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
-        )
-        return if (encrypt) {
-            Base64.encodeToString(cipher.doFinal(data.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
-        } else {
-            String(cipher.doFinal(Base64.decode(data, Base64.DEFAULT)), StandardCharsets.UTF_8)
-        }
-    }
-
-    @Throws(IOException::class)
-    private fun httpPost(url: String, body: String, withValidator: Boolean): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 30_000
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("User-Agent", UA)
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        if (withValidator) validator().takeIf(String::isNotEmpty)?.let { conn.setRequestProperty("validator", it) }
-        conn.doOutput = true
-        try {
-            conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val msg = runCatching { conn.errorStream?.bufferedReader()?.use { r -> r.readText() } }.getOrNull().orEmpty()
-                throw IOException("HTTP $code ${msg.take(80)}")
-            }
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            runCatching { conn.disconnect() }
-        }
-    }
-
-    // ────────────────────── 元数据（语种 / 分类） ──────────────────────
 
     private fun hasTable(name: String): Boolean = runCatching {
         synchronized(this) {
@@ -898,7 +491,7 @@ object LocalCatalogDb {
                         for (i in 0 until urlCount) {
                             val v = str(c, 6 + i)
                             if (v.isNotEmpty()) {
-                                direct = directUrlFromRow(v)
+                                direct = directUrlFromRow(v, File(dbPath).parentFile)
                                 if (direct.isNotEmpty()) break
                             }
                         }
@@ -1283,6 +876,464 @@ object LocalCatalogDb {
         }
     }
 
+    companion object {
+    @Volatile private var valCache = ""
+    @Volatile private var valExp = 0L
+
+    /** 内部统一存放导入/下载得到的曲库文件。 */
+    val managedDir: File get() = File(AppPaths.databaseDir, "duoju")
+    val managedDbFile: File get() = File(managedDir, "song.db")
+
+    private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
+        ?: throw IllegalStateException("应用尚未初始化")
+
+    private fun prefs(): SharedPreferences =
+        ctx().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    /** 导入本地曲库到应用私有目录（按源文件名+路径哈希独立命名，支持多个曲库并存）。 */
+    @Synchronized
+    @Throws(Exception::class)
+    fun importCatalog(path: String?, progress: ((String) -> Unit)? = null): String {
+        val src = File(path?.trim().orEmpty())
+        if (!src.isFile) throw IOException("文件不存在：${src.absolutePath}")
+        val count = validateDb(src)
+        if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表数据）：${src.name}")
+        managedDir.mkdirs()
+        val safeName = src.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)
+        val digest = runCatching {
+            MessageDigest.getInstance("MD5").digest(src.absolutePath.toByteArray(StandardCharsets.UTF_8))
+        }.getOrNull()
+        val hash = digest?.joinToString("") { "%02x".format(it) }?.take(8) ?: "00000000"
+        val dest = File(managedDir, "song_${safeName}_${hash}.db")
+        if (src.absolutePath == dest.absolutePath) return dest.absolutePath
+        if (dest.isFile && validateDb(dest) > 0) return dest.absolutePath
+        val part = File(managedDir, "song.db.importing")
+        val total = src.length()
+        var done = 0L
+        FileInputStream(src).use { input ->
+            FileOutputStream(part).use { output ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                    done += n
+                    if (progress != null && total > 0) {
+                        progress("导入曲库 ${done / 1048576}MB / ${total / 1048576}MB")
+                    }
+                }
+            }
+        }
+        if (validateDb(part) <= 0) {
+            part.delete()
+            throw IOException("导入校验失败，源文件可能不完整")
+        }
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) {
+            part.delete()
+            throw IOException("曲库落盘失败")
+        }
+        return dest.absolutePath
+    }
+
+    /** 写入最近使用列表；多库启用状态由 [CatalogRegistry] 统一持久化。 */
+    fun recordHistory(file: File, source: String = "pick") {
+        val name = file.name
+        try {
+            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
+            val cleaned = JSONArray()
+            cleaned.put(JSONObject().put("path", file.absolutePath).put("name", name))
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val p = item.optString("path", "")
+                if (p.isEmpty() || p == file.absolutePath || !File(p).isFile) continue
+                cleaned.put(JSONObject().put("path", p).put("name", item.optString("name", File(p).name)))
+                if (cleaned.length() >= 8) break
+            }
+            prefs().edit()
+                .putString(KEY_PATH, file.absolutePath)
+                .putString(KEY_NAME, name)
+                .putString(KEY_SOURCE, source)
+                .putBoolean(KEY_RESET, false)
+                .putString(KEY_HISTORY, cleaned.toString())
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "recordHistory failed", e)
+        }
+    }
+
+    /** 最近选择过的曲库（名称 → 路径），按最近使用顺序，仅返回目前仍存在的文件。 */
+    fun recentCatalogs(): List<Pair<String, String>> {
+        val out = LinkedHashMap<String, String>()
+        val current = prefs().getString(KEY_PATH, "").orEmpty()
+        if (current.isNotEmpty() && File(current).isFile) {
+            out[current] = prefs().getString(KEY_NAME, "").orEmpty().ifBlank { File(current).name }
+        }
+        runCatching {
+            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val p = item.optString("path", "")
+                if (p.isNotEmpty() && File(p).isFile && !out.containsKey(p)) {
+                    out[p] = item.optString("name", File(p).name)
+                }
+            }
+        }
+        return out.map { (path, name) -> name to path }
+    }
+
+    private fun detectTable(db: SQLiteDatabase): String {
+        val tables = ArrayList<String>()
+        runCatching {
+            db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
+                while (c.moveToNext()) tables.add(c.getString(0))
+            }
+        }
+        for (prefix in PREFERRED_TABLES) {
+            for (t in tables) if (t.equals(prefix, ignoreCase = true)) return t
+        }
+        for (t in tables) {
+            if (t.startsWith("sqlite_") || t.equals("singer", true) || t.equals("song_type", true)) continue
+            val hasName = runCatching {
+                db.rawQuery("PRAGMA table_info(\"${t.replace("\"", "")}\")", null).use { c ->
+                    var hit = false
+                    while (c.moveToNext()) {
+                        val n = c.getString(1).lowercase(Locale.ROOT)
+                        if (n == "name" || n == "title" || n == "song_name") hit = true
+                    }
+                    hit
+                }
+            }.getOrDefault(false)
+            if (hasName) return t
+        }
+        return ""
+    }
+
+    /** 返回曲库歌曲数；不可识别返回 -1。 */
+    @JvmStatic
+    fun validateDb(file: File?): Long {
+        if (file == null || !file.isFile || file.length() < 1024) return -1L
+        var db: SQLiteDatabase? = null
+        return try {
+            db = SQLiteDatabase.openDatabase(
+                file.absolutePath, null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+            )
+            val table = detectTable(db)
+            if (table.isEmpty()) return -1L
+            db.rawQuery("SELECT COUNT(*) FROM \"${table.replace("\"", "")}\"", null).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "validateDb failed: ${file.absolutePath}", e)
+            -1L
+        } finally {
+            runCatching { db?.close() }
+        }
+    }
+
+    fun scanCandidates(): List<File> {
+        val found = LinkedHashMap<String, File>()
+        val dirs = arrayOf(
+            "/storage/emulated/0/Download", "/storage/emulated/0/Downloads",
+            "/storage/emulated/0/Documents", "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
+            "/storage/emulated/0/KTV/database", "/storage/emulated/0", "/sdcard/Download", "/sdcard",
+        )
+        for (p in dirs) scanDir(File(p), 0, found)
+        val files = runCatching { ctx().filesDir }.getOrNull()
+        if (files != null) {
+            scanDir(files, 0, found)
+            files.parentFile?.let { scanDir(File(it, "files"), 0, found) }
+        }
+        scanDir(AppPaths.databaseDir, 0, found)
+        scanDir(managedDir, 0, found)
+        val out = ArrayList<File>()
+        for (f in found.values) if (validateDb(f) > 0) out.add(f)
+        out.sortByDescending { it.lastModified() }
+        return out
+    }
+
+    private fun scanDir(dir: File, depth: Int, found: MutableMap<String, File>) {
+        if (depth > 2 || found.size > 200) return
+        val list = runCatching { dir.listFiles() }.getOrNull() ?: return
+        for (f in list) {
+            val n = f.name.lowercase(Locale.ROOT)
+            if (f.isDirectory) {
+                if (!n.startsWith(".") && n != "android") scanDir(f, depth + 1, found)
+            } else if (n.endsWith(".db") || n.endsWith(".sqlite") || n.endsWith(".sqlite3")) {
+                found[f.absolutePath] = f
+            }
+        }
+    }
+
+    /**
+     * 重新扫描曲库：优先恢复用户已持久化的选择（重扫不静默改掉用户选中的库），
+     * 仅当该库不存在或损坏时，才从常见目录自动寻找最新可用曲库。
+     */
+
+    fun fetchOfficialDbMeta(): Array<String> {
+        var last: Exception? = null
+        for (base in DB_BASES) {
+            try {
+                val resp = httpPost(base + DB_API, "{}", true)
+                val o = JSONObject(resp)
+                if (o.optInt("statusCode", 0) != 1) throw IOException("曲库接口返回异常")
+                val d = o.optJSONObject("data")
+                val url = d?.optString("url", "")?.trim().orEmpty()
+                if (url.isEmpty()) throw IOException("曲库接口无 url 返回")
+                val ver = d.optString("versionName", "").trim()
+                return arrayOf(ver.ifEmpty { "最新版" }, url)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: IOException("曲库接口无响应")
+    }
+
+    /** 断点续传下载官方曲库并替换当前外部曲库。 */
+    @Synchronized
+    @Throws(Exception::class)
+    fun downloadDb(url: String, progress: ((String) -> Unit)? = null): String {
+        managedDir.mkdirs()
+        val part = File(managedDir, "song.db.part")
+        val dest = managedDbFile
+        var have = if (part.isFile) part.length() else 0L
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 12_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("User-Agent", UA)
+        if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
+        val code: Int
+        try {
+            code = conn.responseCode
+            if (code != 200 && code != 206) throw IOException("下载失败 HTTP $code")
+            if (code == 200) have = 0L
+            val total = (conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L) + have
+            conn.inputStream.use { input ->
+                FileOutputStream(part, have > 0).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var done = have
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        done += n
+                        if (progress != null) {
+                            progress("下载曲库 ${done / 1048576}MB" +
+                                (if (total > 0) " / ${total / 1048576}MB" else ""))
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+        val count = validateDb(part)
+        if (count <= 0) {
+            part.delete()
+            throw IOException("下载文件不是可识别的歌曲库（无 song 等歌曲表数据）")
+        }
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) throw IOException("曲库落盘失败")
+        return dest.absolutePath
+    }
+
+    @JvmStatic
+    fun directUrlFromRow(raw: String?, dbParent: File? = null): String {
+        var v = raw?.trim().orEmpty()
+        if (v.isEmpty()) return ""
+        if (v.startsWith("{") || v.startsWith("[")) {
+            runCatching {
+                val url = findUrlInJson(if (v.startsWith("{")) JSONObject(v) else JSONArray(v))
+                if (!url.isNullOrEmpty()) v = url
+            }
+        }
+        for (part in v.split(Regex("[;|]+"))) {
+            val p = part.trim().trim('"')
+            if (p.startsWith("http://") || p.startsWith("https://") || p.startsWith("content://")) return p
+            if (p.startsWith("file://")) return p
+            if (p.startsWith("/") && File(p).isFile()) return "file://$p"
+        }
+        val p = v.replace('\\', '/')
+        for (base in localDirs(dbParent)) {
+            val f = File(base, p)
+            if (f.isFile) return "file://${f.absolutePath}"
+        }
+        return ""
+    }
+
+    private fun findUrlInJson(o: Any?): String? {
+        if (o is JSONObject) {
+            val it = o.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = o.opt(k)
+                if (v is String && (v.startsWith("http") &&
+                        (k.lowercase(Locale.ROOT).contains("url") ||
+                            v.contains(".mkv") || v.contains(".mp4")))) return v
+                findUrlInJson(v)?.let { return it }
+            }
+        } else if (o is JSONArray) {
+            for (i in 0 until o.length()) findUrlInJson(o.opt(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun localDirs(dbParent: File? = null): List<File> {
+        val out = LinkedHashMap<String, File>()
+        dbParent?.let { out[it.absolutePath] = it }
+        arrayOf(
+            "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
+            "/storage/emulated/0/Download/ktv", "/storage/emulated/0/Download/KTV",
+            "/storage/emulated/0/Movies/ktv", "/storage/emulated/0/Music/ktv",
+            "/storage/emulated/0/Download", "/storage/emulated/0",
+        ).forEach { out[it] = File(it) }
+        runCatching { ctx().filesDir.absolutePath.let { out[it] = File(it) } }
+        return out.values.toList()
+    }
+
+    @JvmStatic
+    fun resolveByNumber(number: String?): String? {
+        val num = number?.trim()?.toLongOrNull() ?: return null
+        if (num < 0) return null
+        return runCatching { builtinPlayUrl(num) }.onFailure {
+            Log.w(TAG, "builtinPlayUrl failed: $num", it)
+        }.getOrNull()
+    }
+
+    private fun builtinPlayUrl(num: Long): String {
+        val now = System.currentTimeMillis()
+        synchronized(URL_CACHE) {
+            val cached = URL_CACHE[num]
+            val exp = URL_CACHE_EXP[num]
+            if (cached != null && exp != null && now < exp) return cached
+        }
+        var lastErr = ""
+        repeat(2) {
+            try {
+                val resp = httpPost(PLAY_URL, aesEcb(true, "{\"number\":$num}"), true).trim()
+                    .let { if (it.startsWith("\"") && it.endsWith("\"") && it.length >= 2) it.substring(1, it.length - 1) else it }
+                val plain = aesEcb(false, resp)
+                val data = JSON_DATA.find(plain)?.groupValues?.getOrNull(1)?.let { unescapeJson(it) }.orEmpty()
+                if (data.startsWith("http")) {
+                    synchronized(URL_CACHE) {
+                        URL_CACHE[num] = data
+                        URL_CACHE_EXP[num] = System.currentTimeMillis() + 600_000L
+                    }
+                    return data
+                }
+                lastErr = plain.take(120)
+            } catch (t: Throwable) {
+                lastErr = t.toString()
+            }
+            resetValidator()
+        }
+        throw IOException("内置播放解析失败：$lastErr")
+    }
+
+    private fun unescapeJson(str: String): String {
+        if (!str.contains('\\')) return str
+        val sb = StringBuilder(str.length)
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (ch != '\\' || i + 1 >= str.length) {
+                sb.append(ch); i++; continue
+            }
+            when (val nx = str[i + 1]) {
+                'b' -> sb.append('\b')
+                'f' -> sb.append('\u000C')
+                'n' -> sb.append('\n')
+                'r' -> sb.append('\r')
+                't' -> sb.append('\t')
+                'u' -> {
+                    if (i + 5 < str.length) {
+                        runCatching { sb.append(Integer.parseInt(str.substring(i + 2, i + 6), 16).toChar()) }
+                            .onFailure { sb.append("\\u") }
+                        i += 5
+                    } else {
+                        sb.append("\\u")
+                        i++
+                    }
+                }
+                else -> sb.append(nx)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
+    // ────────────────────── 官方接口签名 ──────────────────────
+
+    private fun md5Hex(str: String): String {
+        val digest = MessageDigest.getInstance("MD5").digest(str.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 255) }
+    }
+
+    private fun resetValidator() {
+        synchronized(VAL_LOCK) { valCache = ""; valExp = 0L }
+    }
+
+    private fun validator(): String {
+        synchronized(VAL_LOCK) {
+            val now = System.currentTimeMillis()
+            if (valCache.isNotEmpty() && now < valExp) return valCache
+            try {
+                val ts = now.toString()
+                val sign = md5Hex(md5Hex(VAL_SN + VAL_MAC + ts + VAL_SALT + VAL_SECRET) + VAL_MAC + VAL_SN)
+                val json = "{\"mac\":\"$VAL_MAC\",\"sign\":\"$sign\",\"sn\":\"$VAL_SN\"," +
+                    "\"timestamp\":\"$ts\",\"status\":\"success\"}"
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(
+                    Cipher.ENCRYPT_MODE,
+                    SecretKeySpec(VAL_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
+                    IvParameterSpec(VAL_IV.toByteArray(StandardCharsets.UTF_8)),
+                )
+                valCache = Base64.encodeToString(cipher.doFinal(json.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
+                valExp = now + 150_000L
+            } catch (t: Throwable) {
+                valCache = ""; valExp = 0L
+            }
+            return valCache
+        }
+    }
+
+    private fun aesEcb(encrypt: Boolean, data: String): String {
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(
+            if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,
+            SecretKeySpec(AES_KEY.toByteArray(StandardCharsets.UTF_8), "AES"),
+        )
+        return if (encrypt) {
+            Base64.encodeToString(cipher.doFinal(data.toByteArray(StandardCharsets.UTF_8)), Base64.NO_WRAP)
+        } else {
+            String(cipher.doFinal(Base64.decode(data, Base64.DEFAULT)), StandardCharsets.UTF_8)
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun httpPost(url: String, body: String, withValidator: Boolean): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 30_000
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("User-Agent", UA)
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        if (withValidator) validator().takeIf(String::isNotEmpty)?.let { conn.setRequestProperty("validator", it) }
+        conn.doOutput = true
+        try {
+            conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val msg = runCatching { conn.errorStream?.bufferedReader()?.use { r -> r.readText() } }.getOrNull().orEmpty()
+                throw IOException("HTTP $code ${msg.take(80)}")
+            }
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
     fun formatSize(file: File): String {
         val n = file.length()
         return if (n >= 1048576) "${n / 1048576}MB" else "${maxOf(1L, n / 1024)}KB"
@@ -1296,5 +1347,6 @@ object LocalCatalogDb {
     /** 尝试从路径中解析文件扩展名，用于下载文件名提示。 */
     fun mediaExt(name: String): String? = MEDIA_EXTS.firstOrNull { name.lowercase(Locale.ROOT).endsWith(it) }
 
-    internal fun clampLimit(limit: Int): Int = min(limit.coerceAtLeast(1), 500)
+    fun clampLimit(limit: Int): Int = min(limit.coerceAtLeast(1), 500)
+    }
 }

@@ -65,30 +65,52 @@ jobs:
           echo "tag=v${VERSION_NAME_BASE}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
-      - name: 构建 APK（Gradle，沿用 signing/kj.keystore 原签名，按 ABI 分包）
+      - name: 构建 APK（Gradle，含 lintVitalRelease 闸门，沿用原签名并按 ABI 分包）
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew assembleRelease -x lintVitalRelease
+          ./gradlew lintVitalRelease assembleRelease
           cp app/build/outputs/apk/release/*-arm64.apk .
           cp app/build/outputs/apk/release/*-armv7a.apk .
           ls -la cwktv-v*.apk
 
-      - name: 校验双 ABI APK 签名与 ABI 内容
+      - name: 校验双 ABI APK 签名、ABI 纯净性与版本递增
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER_NAME: ${{ steps.ver.outputs.name }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
         run: |
           set -euo pipefail
-          for f in "cwktv-v${VER_NAME}-arm64.apk" "cwktv-v${VER_NAME}-armv7a.apk"; do
+          EXPECT_SHA="339b254f469ebc64e081ce4fde36556d1756231210f83ae486e2ee1462c5ff06"
+          check_apk() {
+            local f="$1" expect_abi="$2" expect_ver="$3"
             echo "== $f $(stat -c%s "$f") bytes"
             apksigner verify --print-certs "$f" | head -3
-            aapt2 dump badging "$f" | head -3
-            echo "-- native ABI --"
-            unzip -l "$f" | grep -oE 'lib/(arm64-v8a|armeabi-v7a)/' | sort -u
-          done
+            local sha
+            sha="$(apksigner verify --print-certs "$f" | awk -F': ' '/SHA-256 digest/{print $2; exit}')"
+            [ "$sha" = "$EXPECT_SHA" ] || { echo "签名指纹不匹配: $sha"; exit 1; }
+            local abis
+            abis="$(unzip -l "$f" | grep -oE 'lib/(arm64-v8a|armeabi-v7a)/' | sort -u | tr '\n' ' ')"
+            echo "-- native ABI: $abis"
+            [ "$abis" = "lib/${expect_abi}/ " ] || { echo "ABI 不纯净: 期望仅 lib/${expect_abi}/，实际 $abis"; exit 1; }
+            local code
+            code="$(aapt2 dump badging "$f" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")"
+            echo "-- versionCode: $code"
+            [ "$code" = "$expect_ver" ] || { echo "versionCode 不匹配: $code != $expect_ver"; exit 1; }
+          }
+          check_apk "cwktv-v${VER_NAME}-arm64.apk" "arm64-v8a" "$((VER_CODE * 10 + 2))"
+          check_apk "cwktv-v${VER_NAME}-armv7a.apk" "armeabi-v7a" "$((VER_CODE * 10 + 1))"
+          # 与最近一次 Release 的 versionCode 比较，确保递增（升级安装不会因版本回退失败）
+          PREV_CODE="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' \
+            | xargs -r -I{} gh release view {} --json body --jq '.body' \
+            | sed -n 's/.*versionCode \([0-9]*\).*/\1/p' | head -1 || true)"
+          if [ -n "$PREV_CODE" ]; then
+            echo "-- 上次 Release versionCode: $PREV_CODE"
+            [ "$VER_CODE" -gt "$PREV_CODE" ] || { echo "versionCode 未递增: $VER_CODE <= $PREV_CODE"; exit 1; }
+          fi
 
       - name: 生成 Release 说明
         env:

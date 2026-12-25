@@ -34,6 +34,8 @@ class Song {
     @JvmField var pOrigin: String? = null
     @JvmField var pAccomp: String? = null
     @JvmField var oModeChannels: String? = null
+    /** 歌曲所属曲库路径，供多库并用时精准解析播放直链。 */
+    @JvmField var catalogPath: String? = null
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -75,8 +77,8 @@ class Song {
 
     fun getDownloadUrl(): String {
         downloadUrl?.takeIf(String::isNotEmpty)?.let { return it }
-        // 多聚本地曲库模式：曲库只有数字编号时走多聚内置在线解析。
-        LocalCatalogDb.resolveByNumber(id)?.takeIf(String::isNotEmpty)?.let {
+        // 多曲库并用模式：按歌曲所属曲库解析，避免跨库编号冲突。
+        CatalogRegistry.resolveByNumber(catalogPath, id)?.takeIf(String::isNotEmpty)?.let {
             downloadUrl = it
             return it
         }

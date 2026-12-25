@@ -23,6 +23,7 @@ import android.widget.TextView
 class CatalogGuideView(
     context: Context,
     private val actions: Actions,
+    private val compact: Boolean = false,
 ) : FrameLayout(context) {
 
     interface Actions {
@@ -62,11 +63,12 @@ class CatalogGuideView(
         addView(
             card,
             FrameLayout.LayoutParams(
-                minOf(dp(580), resources.displayMetrics.widthPixels - dp(32)),
+                if (compact) resources.displayMetrics.widthPixels - dp(24)
+                else minOf(dp(580), resources.displayMetrics.widthPixels - dp(32)),
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(76)
+                bottomMargin = dp(if (compact) 56 else 76)
             },
         )
 
@@ -123,8 +125,8 @@ class CatalogGuideView(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
-        btnMuse = guideButton("下载官方曲库", primary = true) { actions.onDownloadMuse() }
-        btnDuoju = guideButton("下载多聚曲库", primary = false) { actions.onDownloadDuoju() }
+        btnMuse = guideButton(if (compact) "官方曲库" else "下载官方曲库", primary = true) { actions.onDownloadMuse() }
+        btnDuoju = guideButton(if (compact) "多聚曲库" else "下载多聚曲库", primary = false) { actions.onDownloadDuoju() }
         actionsRow.addView(btnMuse, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) })
         actionsRow.addView(btnDuoju, LinearLayout.LayoutParams(0, dp(44), 1f))
         card.addView(actionsRow, LinearLayout.LayoutParams(-1, -2))
@@ -133,8 +135,8 @@ class CatalogGuideView(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, 0)
         }
-        btnPick = guideButton("选择曲库文件", primary = false) { actions.onPickFile() }
-        btnRescan = guideButton("重新扫描曲库", primary = false) { actions.onRescan() }
+        btnPick = guideButton(if (compact) "选曲库文件" else "选择曲库文件", primary = false) { actions.onPickFile() }
+        btnRescan = guideButton(if (compact) "重扫曲库" else "重新扫描曲库", primary = false) { actions.onRescan() }
         moreRow.addView(btnPick, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
         moreRow.addView(btnRescan, LinearLayout.LayoutParams(0, dp(40), 1f))
         card.addView(moreRow, LinearLayout.LayoutParams(-1, -2))
@@ -145,7 +147,7 @@ class CatalogGuideView(
             this.text = text
             isClickable = true
             isFocusable = true
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12f else 13f)
             setTextColor(if (primary) Color.rgb(45, 20, 65) else Color.rgb(242, 232, 252))
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
@@ -175,8 +177,8 @@ class CatalogGuideView(
         btnPick.isEnabled = !downloading
         btnRescan.isEnabled = !downloading
         dismissButton.isEnabled = !downloading
-        btnMuse.text = if (downloading) "请稍候…" else "下载官方曲库"
-        btnDuoju.text = if (downloading) "请稍候…" else "下载多聚曲库"
+        btnMuse.text = if (downloading) "请稍候…" else if (compact) "官方曲库" else "下载官方曲库"
+        btnDuoju.text = if (downloading) "请稍候…" else if (compact) "多聚曲库" else "下载多聚曲库"
     }
 
     private fun dp(value: Int): Int =

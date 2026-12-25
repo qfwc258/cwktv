@@ -96,6 +96,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
@@ -254,15 +255,12 @@ class MainActivity : AppCompatActivity() {
      */
     val downloads: MutableList<DownloadTask> = ArrayList<DownloadTask>()
 
-    private var content: LinearLayout? = null
     private var nav: LinearLayout? = null
     private var header: TextView? = null
     private var status: TextView? = null
     private var progress: ProgressBar? = null
-    private var databaseLoadingOverlay: FrameLayout? = null
     private var databaseLoadingText: TextView? = null
     private var databaseLoadingProgress: ProgressBar? = null
-    private var databaseRetryButton: TextView? = null
     @Volatile private var databaseBootstrapRunning = false
     private var player: KtvVideoView? = null
 
@@ -311,6 +309,8 @@ class MainActivity : AppCompatActivity() {
     private val micActivator = MicActivator()
     private var currentRecording: File? = null
     private var currentPage = "首页"
+    /** 旧程序化页面容器：仅供历史 UI 方法引用，现行页面由新布局承载。 */
+    private var content: LinearLayout? = null
 
     private data class FocusBookmark(
         val resourceName: String?,
@@ -693,12 +693,11 @@ class MainActivity : AppCompatActivity() {
         if (databaseBootstrapRunning) return
         databaseBootstrapRunning = true
         lastDatabaseProgressText = ""
-        showDatabaseLoading(false, "", null)
         showHomePage()
         io.execute {
             // 用户已通过「选择曲库文件 / 下载曲库 / 重新扫描曲库」启用多聚本地曲库时，
             // 优先加载它，跳过官方 Muse 同步；点「重置曲库」后恢复官方曲库。
-            if (LocalCatalogDb.hasSavedCatalog()) {
+            if (CatalogRegistry.hasSavedCatalog()) {
                 library.muse.close()
                 val localOk = library.muse.open()
                 val localCount = if (localOk) library.muse.songCount() else 0
@@ -741,49 +740,63 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 后台静默同步官方 Muse 曲库；仅在确实有更新时才下载，不弹全屏遮罩。 */
+    private fun endMuseDownload() {
+        synchronized(catalogLock) { catalogGuideDownloading = false }
+    }
+
+    /** 后台静默同步官方 Muse 曲库；仅在确实有更新时才下载，不弹全屏遮罩。 */
     private fun syncMuseDatabaseInBackground() {
+        if (!synchronized(catalogLock) {
+            if (catalogBusy()) false else { catalogSwitching = true; true }
+        }) return
         io.execute {
-            val remoteVersion = DatabaseBootstrapper.fetchRemoteVersion()
-            if (remoteVersion == null) {
-                Log.w(TAG, "后台曲库同步：获取远端版本失败，继续使用本地曲库")
-                MiliLog.warn(
-                    "DB-SYNC fetchRemoteVersion=null localDbOk=true " +
-                        "sdk=${android.os.Build.VERSION.SDK_INT} root=${AppPaths.root.absolutePath}",
-                )
-                return@execute
-            }
-            val localVersion = DatabaseBootstrapper.getLocalDbVersion()
-            if (remoteVersion == localVersion) {
-                DatabaseBootstrapper.markSynced()
-                return@execute
-            }
-            val result = DatabaseBootstrapper.download(::showDatabaseDownloadProgress)
-            if (result.isFailure) {
-                val msg = result.exceptionOrNull()?.message.orEmpty()
-                Log.w(TAG, "后台曲库同步失败，保留旧曲库：$msg")
-                main.post {
-                    updateCatalogGuide("曲库更新失败，继续使用本地曲库（$msg）", null, false)
-                    toast("曲库更新失败，已使用本地曲库")
+            try {
+                val remoteVersion = DatabaseBootstrapper.fetchRemoteVersion()
+                if (remoteVersion == null) {
+                    Log.w(TAG, "后台曲库同步：获取远端版本失败，继续使用本地曲库")
+                    MiliLog.warn(
+                        "DB-SYNC fetchRemoteVersion=null localDbOk=true " +
+                            "sdk=${android.os.Build.VERSION.SDK_INT} root=${AppPaths.root.absolutePath}",
+                    )
+                    return@execute
                 }
-                return@execute
-            }
-            library.muse.close()
-            if (library.muse.open()) {
-                val count = library.muse.songCount()
-                warmRemoteBrowseCache(count)
-                main.post { onCatalogReady(count, "曲库已更新：$count 首") }
+                val localVersion = DatabaseBootstrapper.getLocalDbVersion()
+                if (remoteVersion == localVersion) {
+                    DatabaseBootstrapper.markSynced()
+                    return@execute
+                }
+                val result = DatabaseBootstrapper.download(::showDatabaseDownloadProgress)
+                if (result.isFailure) {
+                    val msg = result.exceptionOrNull()?.message.orEmpty()
+                    Log.w(TAG, "后台曲库同步失败，保留旧曲库：$msg")
+                    main.post {
+                        updateCatalogGuide("曲库更新失败，继续使用本地曲库（$msg）", null, false)
+                        toast("曲库更新失败，已使用本地曲库")
+                    }
+                    return@execute
+                }
+                CatalogRegistry.enableOfficial()
+                library.muse.close()
+                if (library.muse.open()) {
+                    val count = library.muse.songCount()
+                    warmRemoteBrowseCache(count)
+                    main.post { onCatalogReady(count, "曲库已更新：$count 首") }
+                }
+            } finally {
+                endCatalogSwitch()
             }
         }
     }
 
-    /** 用户主动触发的官方曲库下载：进度显示在引导卡，完成后自动选择使用。 */
+    /** 用户主动触发的官方曲库下载：进度显示在引导卡，完成后启用官方库并与本地库并用。 */
     private fun startMuseDbDownload() {
-        if (catalogGuideDownloading || duojuDbDownloading) {
-            toast("曲库正在下载中，请稍候")
+        if (!synchronized(catalogLock) {
+            if (catalogBusy()) false else { catalogGuideDownloading = true; true }
+        }) {
+            toast("曲库操作进行中，请稍候")
             return
         }
         catalogGuideDismissed = false
-        catalogGuideDownloading = true
         updateCatalogGuide("正在检查官方曲库版本…", null, true)
         io.execute {
             try {
@@ -792,30 +805,33 @@ class MainActivity : AppCompatActivity() {
                     throw IllegalStateException("无法连接曲库服务器（获取远端版本失败）")
                 }
                 val localVersion = DatabaseBootstrapper.getLocalDbVersion()
-                if (library.muse.isAvailable() && localVersion == remoteVersion) {
+                if (localVersion == remoteVersion && File(CatalogRegistry.officialDbFile().absolutePath).isFile) {
                     DatabaseBootstrapper.markSynced()
+                    CatalogRegistry.enableOfficial()
+                    library.muse.close()
+                    library.muse.open()
                     val count = library.muse.songCount()
                     main.post {
-                        catalogGuideDownloading = false
+                        endMuseDownload()
                         onCatalogReady(count, "官方曲库已是最新版本：$count 首")
                     }
                     return@execute
                 }
-                // 显式下载官方曲库时切回官方引擎（不再委托给多聚本地曲库）。
-                LocalCatalogDb.resetDb()
-                library.muse.close()
                 val result = DatabaseBootstrapper.download(::showDatabaseDownloadProgress)
                 if (result.isFailure) throw result.exceptionOrNull() ?: IllegalStateException("下载失败")
+                // 官方库加入启用列表，保留用户已启用的本地曲库，实现多库并用。
+                CatalogRegistry.enableOfficial()
+                library.muse.close()
                 if (!library.muse.open()) throw IllegalStateException("曲库文件校验失败")
                 val count = library.muse.songCount()
                 warmRemoteBrowseCache(count)
                 main.post {
-                    catalogGuideDownloading = false
+                    endMuseDownload()
                     onCatalogReady(count, "官方曲库已就绪：$count 首")
                 }
             } catch (e: Exception) {
                 main.post {
-                    catalogGuideDownloading = false
+                    endMuseDownload()
                     updateCatalogGuide("官方曲库下载失败：${e.message}", null, false)
                     toast("曲库下载失败：${e.message}")
                 }
@@ -826,7 +842,7 @@ class MainActivity : AppCompatActivity() {
     /** 曲库可用后的统一收尾：刷新列表、隐藏引导、释放启动随机播放。 */
     private fun onCatalogReady(count: Int, message: String?, after: Runnable? = null) {
         catalogSongCount = count
-        catalogEngine = if (LocalCatalogDb.isOpen()) "多聚本地曲库" else "官方 Muse 曲库"
+        catalogEngine = if (CatalogRegistry.isOpen()) "多聚本地曲库" else "官方 Muse 曲库"
         refreshLibrary(Runnable {
             hideCatalogGuide()
             if (!message.isNullOrEmpty()) toast(message)
@@ -864,7 +880,7 @@ class MainActivity : AppCompatActivity() {
                 catalogGuideDismissed = true
                 hideCatalogGuide()
             }
-        }).also { catalogGuide = it }
+        }, compact = DeviceProfile.isPhonePortrait(this)).also { catalogGuide = it }
         if (guide.parent == null) {
             root.addView(guide, FrameLayout.LayoutParams(-1, -1))
         }
@@ -922,9 +938,50 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
     }
 
+    /** 系统文件选择器（SAF）：无需存储权限即可从任意目录/USB 选择 .db 曲库。 */
+    private fun openSafCatalog() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("*/*"))
+        }
+        runCatching { startActivityForResult(intent, REQUEST_SAF_CATALOG) }
+            .onFailure { toast("无法打开文件选择器：${it.message}") }
+    }
+
+    private fun handleSafCatalogUri(uri: android.net.Uri) {
+        if (catalogBusy()) { toast("曲库操作进行中，请稍候"); return }
+        busy(true, "正在读取所选曲库文件…")
+        io.execute {
+            val result = runCatching {
+                val dir = File(AppPaths.databaseDir, "duoju").apply { mkdirs() }
+                val dest = File(dir, "saf_${System.currentTimeMillis()}.db")
+                contentResolver.openInputStream(uri).use { input ->
+                    if (input == null) throw IOException("无法读取选中的文件")
+                    FileOutputStream(dest).use { output -> input.copyTo(output, 256 * 1024) }
+                }
+                if (LocalCatalogDb.validateDb(dest) <= 0) {
+                    dest.delete()
+                    throw IOException("所选文件不是可识别的歌曲库")
+                }
+                dest.absolutePath
+            }
+            main.post {
+                busy(false, "")
+                result.fold(
+                    onSuccess = { path -> useDuojuCatalogFile(File(path), importFirst = false) },
+                    onFailure = { toast("读取曲库失败：${it.message}") },
+                )
+            }
+        }
+    }
+
     @Deprecated("Deprecated in Android")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SAF_CATALOG && resultCode == android.app.Activity.RESULT_OK) {
+            data?.data?.let(::handleSafCatalogUri)
+        }
     }
 
     override fun onDestroy() {
@@ -1095,6 +1152,11 @@ class MainActivity : AppCompatActivity() {
     /** 手机竖屏：纵向堆叠播放器、快捷卡与分类卡，顶部/底部栏压缩到 48dp。 */
     private fun applyPhonePortraitLayout() {
         val bar = dp(48)
+        // 按实际可用高度弹性分配，避免 480~568dp 高的小屏手机出现固定高度溢出。
+        val availH = (resources.displayMetrics.heightPixels - bar * 2 - dp(20)).coerceAtLeast(dp(300))
+        val leftH = minOf(dp(216), (availH * 0.38f).toInt()).coerceAtLeast(dp(150))
+        val subPlayerH = (leftH - dp(28)).coerceAtLeast(dp(120))
+        val cardRowH = dp(44)
         findViewById<ViewGroup?>(R.id.top_bar)?.apply {
             layoutParams = layoutParams.apply { height = bar }
             setPadding(dp(6), 0, dp(6), 0)
@@ -1138,12 +1200,12 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<LinearLayout?>(R.id.left_column)?.apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
-                width = -1; height = dp(216); weight = 0f
+                width = -1; height = leftH; weight = 0f
                 leftMargin = 0; rightMargin = 0; bottomMargin = dp(6)
             }
         }
         findViewById<View?>(R.id.player_container)?.layoutParams =
-            findViewById<View>(R.id.player_container).layoutParams.apply { height = dp(184) }
+            findViewById<View>(R.id.player_container).layoutParams.apply { height = subPlayerH }
         findViewById<View?>(R.id.keyboard_area)?.visibility = View.GONE
         findViewById<LinearLayout?>(R.id.right_column)?.apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
@@ -1163,19 +1225,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val playerWidth = resources.displayMetrics.widthPixels - dp(16)
+        val homePlayerH = minOf((playerWidth * 9f / 16f).toInt(), (availH * 0.36f).toInt(), dp(240))
+            .coerceAtLeast(dp(120))
         findViewById<FrameLayout?>(R.id.home_player_container)?.layoutParams =
             (findViewById<FrameLayout>(R.id.home_player_container).layoutParams as LinearLayout.LayoutParams).apply {
                 width = -1
-                height = ((playerWidth * 9f) / 16f).toInt().coerceAtMost(dp(240))
+                height = homePlayerH
                 weight = 0f
                 bottomMargin = dp(6)
             }
         findViewById<View?>(R.id.home_bottom_cards_row)?.layoutParams =
-            findViewById<View>(R.id.home_bottom_cards_row).layoutParams.apply { height = dp(48) }
+            findViewById<View>(R.id.home_bottom_cards_row).layoutParams.apply { height = cardRowH }
         findViewById<LinearLayout?>(R.id.home_center_column)?.apply {
             visibility = View.VISIBLE
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
-                width = -1; height = dp(190); weight = 0f
+                width = -1; height = (availH - homePlayerH - cardRowH - dp(20)).coerceAtLeast(dp(120)); weight = 0f
                 leftMargin = 0; rightMargin = 0
             }
         }
@@ -1204,11 +1268,11 @@ class MainActivity : AppCompatActivity() {
     private fun restoreLandscapeLayout() {
         val bar = dp(if (compactUi) 52 else 64)
         findViewById<ViewGroup?>(R.id.top_bar)?.apply {
-            layoutParams = layoutParams.apply { height = dp(64) }
+            layoutParams = layoutParams.apply { height = bar }
             setPadding(dp(10), 0, dp(8), 0)
         }
         findViewById<ViewGroup?>(R.id.bottom_bar)?.apply {
-            layoutParams = layoutParams.apply { height = dp(64) }
+            layoutParams = layoutParams.apply { height = bar }
             setPadding(dp(10), 0, dp(10), 0)
         }
         findViewById<View?>(R.id.text_logo)?.layoutParams =
@@ -1286,12 +1350,10 @@ class MainActivity : AppCompatActivity() {
             window.decorView.post {
                 applyHomePlayerAspect()
                 applyHomeBottomCardsScale()
-                catalogGuide?.let { guide ->
-                    (guide.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                        lp.width = minOf(dp(580), resources.displayMetrics.widthPixels - dp(32))
-                        guide.layoutParams = lp
-                    }
-                }
+                // 横竖屏切换后重建引导卡，使其按新屏幕类型/方向重新计算宽度、边距与按钮文案。
+                catalogGuide?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                catalogGuide = null
+                showCatalogGuide(force = true)
             }
         }
     }
@@ -1452,7 +1514,7 @@ class MainActivity : AppCompatActivity() {
         addNav("📡 网络", View.OnClickListener { v: View? -> showNetworkDialog() })
         addNav("🖥️ 屏幕", View.OnClickListener { v: View? -> showScreenDialog() })
         addNav("📦 应用", View.OnClickListener { v: View? -> showAppCenter() })
-        addNav("🔧 维护", View.OnClickListener { v: View? -> showLibraryMaintenance() })
+        addNav("🔧 维护", View.OnClickListener { v: View? -> showCatalogManager() })
         addNav("📻 广播", View.OnClickListener { v: View? -> showTableBroadcast() })
         addNav("⚙️ 设置", View.OnClickListener { v: View? -> showSettings() })
 
@@ -1627,7 +1689,7 @@ class MainActivity : AppCompatActivity() {
             grid,
             "曲库维护",
             "清理 / 重建 / 导出",
-            View.OnClickListener { v: View? -> showLibraryMaintenance() })
+            View.OnClickListener { v: View? -> showCatalogManager() })
         addTile(
             grid,
             "包房广播",
@@ -3568,7 +3630,7 @@ class MainActivity : AppCompatActivity() {
         left.addView(
             button(
                 "曲库维护",
-                View.OnClickListener { v: View? -> showLibraryMaintenance() })
+                View.OnClickListener { v: View? -> showCatalogManager() })
         )
         left.addView(button("存储信息", View.OnClickListener { v: View? -> showStorageDialog() }))
         left.addView(button("配置备份", View.OnClickListener { v: View? -> showBackupTools() }))
@@ -3681,7 +3743,7 @@ class MainActivity : AppCompatActivity() {
         left.addView(
             button(
                 "打开曲库维护",
-                View.OnClickListener { v: View? -> showLibraryMaintenance() })
+                View.OnClickListener { v: View? -> showCatalogManager() })
         )
 
         val right = panel()
@@ -3707,80 +3769,9 @@ class MainActivity : AppCompatActivity() {
         right.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
     }
 
-    private fun showLibraryMaintenance() {
-        setPage("维护")
-        content!!.removeAllViews()
-        val left = panel()
-        content!!.addView(left, LinearLayout.LayoutParams(dp(340), -1))
-        left.addView(sectionTitle("曲库维护"))
-        left.addView(button("重扫本地曲库", View.OnClickListener { v: View? ->
-            refreshLibrary(
-                Runnable { showLibraryMaintenance() })
-        }))
-        left.addView(button("同步网络曲库", View.OnClickListener { v: View? -> fetchCatalog() }))
-        left.addView(button(if (catalogGuideDownloading) "官方曲库下载中…" else "下载官方曲库",
-            View.OnClickListener { startMuseDbDownload() }))
-        left.addView(label("官方曲库：" + (if (LocalCatalogDb.hasSavedCatalog()) "已切换多聚曲库" else
-            (if (library.muse.isAvailable()) "已就绪 ${library.muse.songCount()} 首" else "未初始化，可点击上方下载")),
-            12, Color.LTGRAY))
-        left.addView(sectionTitle("多聚本地曲库"))
-        left.addView(label("当前：" + LocalCatalogDb.statusSummary(), 13, Color.LTGRAY))
-        left.addView(button("选择曲库文件", View.OnClickListener { showDuojuCatalogBrowser(duojuBrowseDir) }))
-        left.addView(button(if (duojuDbDownloading) "曲库下载中…" else "下载曲库", View.OnClickListener { confirmDuojuDbDownload() }))
-        left.addView(button("重新扫描曲库", View.OnClickListener { rescanDuojuCatalog() }))
-        left.addView(button("扫描结果列表", View.OnClickListener { showDuojuScanResults() }))
-        left.addView(button("重置曲库", View.OnClickListener { resetDuojuCatalog() }))
-        if (duojuDbMessage.isNotEmpty()) {
-            left.addView(label(duojuDbMessage, 12, Color.YELLOW))
-        }
-        left.addView(button("清除网络缓存", View.OnClickListener { v: View? ->
-            val deleted = library.clearRemoteCache()
-            refreshLibrary(Runnable {
-                toast(if (deleted) "网络曲库缓存已清除" else "没有可清除的网络缓存")
-                showLibraryMaintenance()
-            })
-        }))
-        left.addView(button("清空下载任务", View.OnClickListener { v: View? ->
-            downloads.clear()
-            showLibraryMaintenance()
-        }))
-        left.addView(button("清理失效已点", View.OnClickListener { v: View? ->
-            removeMissingQueueItems()
-            showLibraryMaintenance()
-        }))
-        left.addView(button("恢复隐藏歌曲", View.OnClickListener { v: View? ->
-            store.hiddenSongIds.clear()
-            saveState()
-            refreshLibrary(Runnable {
-                toast("已恢复隐藏歌曲")
-                showLibraryMaintenance()
-            })
-        }))
-
-        val right = panel()
-        content!!.addView(right, LinearLayout.LayoutParams(0, -1, 1f))
-        right.addView(sectionTitle("曲库概览"))
-        right.addView(label("总曲库：" + library.allSongs().size + " 首", 22, Color.WHITE))
-        right.addView(label("已点：" + orderQueue!!.size + " 首", 20, Color.LTGRAY))
-        right.addView(label("已唱：" + sangHistory.size + " 首", 20, Color.LTGRAY))
-        right.addView(label("下载任务：" + downloads.size, 20, Color.LTGRAY))
-        right.addView(label("隐藏歌曲：" + store.hiddenSongIds.size + " 首", 20, Color.LTGRAY))
-        right.addView(label("曲库引擎：" + (if (LocalCatalogDb.isOpen()) "多聚本地曲库" else "官方 Muse 曲库"), 18, Color.LTGRAY))
-        if (LocalCatalogDb.isOpen()) {
-            right.addView(label("曲库表：" + LocalCatalogDb.currentTable() + "（" + LocalCatalogDb.songCount() + " 首）", 16, Color.LTGRAY))
-            val urlCols = LocalCatalogDb.urlFields()
-            right.addView(label("直链字段：" + (if (urlCols.isEmpty()) "无（走内置编号解析）" else urlCols.joinToString(" / ")), 16, Color.LTGRAY))
-        }
-        right.addView(label("本地目录：" + library.rootDir.getAbsolutePath(), 18, Color.LTGRAY))
-        right.addView(label("导入目录：" + library.importDir.getAbsolutePath(), 18, Color.LTGRAY))
-    }
-
-    // ─────────────────── 多聚 KTV 本地曲库管理 ───────────────────
-
     private fun updateDuojuDbMessage(message: String) {
         duojuDbMessage = message
         if (duojuDbDownloading) updateCatalogGuide(message, null, true)
-        if (currentPage == "维护") showLibraryMaintenance()
     }
 
     /** 重新加载曲库（让 MuseDatabase 切换到已选中的多聚本地曲库）并刷新界面。 */
@@ -3795,8 +3786,7 @@ class MainActivity : AppCompatActivity() {
                 busy(false, "")
                 if (ok) {
                     onCatalogReady(count, "曲库就绪：$count 首") {
-                        if (currentPage == "维护") showLibraryMaintenance()
-                        after?.run()
+                                        after?.run()
                     }
                 } else {
                     toast("曲库加载失败")
@@ -3807,114 +3797,88 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 内置文件浏览器：选择 .db / .sqlite / .sqlite3 曲库文件。 */
-    private fun showDuojuCatalogBrowser(dirPath: String) {
-        setPage("维护")
-        content!!.removeAllViews()
-        val dir = File(dirPath).takeIf { it.isDirectory } ?: File("/storage/emulated/0")
-        duojuBrowseDir = dir.absolutePath
-        val left = panel()
-        content!!.addView(left, LinearLayout.LayoutParams(dp(340), -1))
-        left.addView(sectionTitle("选择曲库文件"))
-        left.addView(label("在内置文件浏览中选择 .db/.sqlite 歌曲库", 12, Color.LTGRAY))
-        val roots = arrayOf(
-            "/storage/emulated/0/Download", "/storage/emulated/0/Documents",
-            "/storage/emulated/0", "/sdcard",
-        )
-        for (root in roots) {
-            left.addView(button(File(root).name + "  " + root, View.OnClickListener {
-                showDuojuCatalogBrowser(root)
-            }))
-        }
-        dir.parentFile?.let { parent ->
-            left.addView(button("上一级", View.OnClickListener { showDuojuCatalogBrowser(parent.absolutePath) }))
-        }
-        left.addView(button("返回曲库维护", View.OnClickListener { showLibraryMaintenance() }))
-        left.addView(label("当前目录：" + dir.absolutePath, 12, Color.LTGRAY))
 
-        val right = panel()
-        content!!.addView(right, LinearLayout.LayoutParams(0, -1, 1f))
-        right.addView(sectionTitle(dir.absolutePath))
-        val files = runCatching { dir.listFiles() }.getOrNull().orEmpty()
-            .filter { it.isDirectory || LocalCatalogDb.isDbFile(it) }
-            .sortedWith(Comparator { a, b ->
-                when {
-                    a.isDirectory != b.isDirectory -> if (a.isDirectory) -1 else 1
-                    else -> a.name.compareTo(b.name, ignoreCase = true)
-                }
-            })
-        val names = ArrayList<String?>()
-        val targets = ArrayList<File>()
-        for (f in files) {
-            targets.add(f)
-            names.add(if (f.isDirectory) "[目录] ${f.name}/" else "[曲库] ${f.name}    ${LocalCatalogDb.formatSize(f)}")
-        }
-        if (names.isEmpty()) names.add("此目录为空或无读取权限，请把 db 放到 Download 后重试")
-        val list = listView()
-        val adapter = tvAdapter()
-        for (n in names) adapter.add(n)
-        list.adapter = adapter
-        list.setOnItemClickListener { _, _, position, _ ->
-            if (position >= targets.size) return@setOnItemClickListener
-            val f = targets[position]
-            if (f.isDirectory) showDuojuCatalogBrowser(f.absolutePath) else useDuojuCatalogFile(f)
-        }
-        right.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+    // ─────────────────── 曲库管理 / 多库并用（弹窗式，随时可进） ───────────────────
+
+    private val catalogLock = Any()
+    @Volatile private var catalogSwitching = false
+
+    /** 统一的曲库互斥闸门：下载/导入/切换/扫描不可并发，避免写坏数据库或状态错乱。 */
+    private fun catalogBusy(): Boolean =
+        catalogGuideDownloading || duojuDbDownloading || catalogSwitching
+
+    private fun beginCatalogSwitch(): Boolean = synchronized(catalogLock) {
+        if (catalogBusy()) false else { catalogSwitching = true; true }
     }
 
-    /** 扫描结果列表：列出常见位置中可识别的歌曲库 db。 */
-    private fun showDuojuScanResults() {
-        setPage("维护")
-        content!!.removeAllViews()
-        val left = panel()
-        content!!.addView(left, LinearLayout.LayoutParams(dp(340), -1))
-        left.addView(sectionTitle("扫描曲库"))
-        left.addView(label("扫描 Download / Documents / KTV / 内部存储等常见位置（浅层）", 12, Color.LTGRAY))
-        left.addView(button("重新扫描", View.OnClickListener { rescanDuojuCatalog() }))
-        left.addView(button("返回曲库维护", View.OnClickListener { showLibraryMaintenance() }))
-        val right = panel()
-        content!!.addView(right, LinearLayout.LayoutParams(0, -1, 1f))
-        right.addView(sectionTitle("可识别的曲库文件"))
-        busy(true, "正在扫描曲库文件...")
-        io.execute {
-            val found = runCatching { LocalCatalogDb.scanCandidates() }.getOrDefault(emptyList())
-            main.post {
-                busy(false, "")
-                val names = ArrayList<String?>()
-                for (f in found) {
-                    names.add("${f.name}    ${LocalCatalogDb.formatSize(f)}    ${f.absolutePath}")
-                }
-                if (names.isEmpty()) names.add("没扫到可识别的歌曲库 db，请把 db 放到 Download 或手动选择")
-                val list = listView()
-                val adapter = tvAdapter()
-                for (n in names) adapter.add(n)
-                list.adapter = adapter
-                list.setOnItemClickListener { _, _, position, _ ->
-                    if (position >= found.size) return@setOnItemClickListener
-                    useDuojuCatalogFile(found[position])
-                }
-                right.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-            }
-        }
+    private fun endCatalogSwitch() {
+        synchronized(catalogLock) { catalogSwitching = false }
     }
 
-    // ─────────────────── 曲库管理 / 更换（弹窗式，随时可进） ───────────────────
-
-    /** 统一的曲库管理入口：显示当前持久化选择、历史曲库与全部更换操作。 */
+    /** 统一的曲库管理入口：多库勾选并用、添加/移除、下载、重扫与重置。 */
     private fun showCatalogManager() {
         if (isFinishing || isDestroyed) return
         CatalogManagerUi.buildManagerDialog(
             context = this,
-            onSwitch = { path -> useDuojuCatalogFile(File(path), importFirst = false) },
-            onPickFile = { showCatalogFilePicker(duojuBrowseDir) },
+            onToggle = { path, enabled -> toggleCatalog(path, enabled) },
+            onAdd = { showCatalogFilePicker(duojuBrowseDir) },
+            onSafPick = { openSafCatalog() },
+            onRemove = { path -> removeCatalog(path) },
             onScanList = { showCatalogScanList() },
             onDownloadMuse = { startMuseDbDownload() },
             onDownloadDuoju = { confirmDuojuDbDownload() },
+            onCancelDownload = { cancelCatalogDownload() },
             onRescan = { rescanDuojuCatalog() },
             onReset = { resetDuojuCatalog() },
+            downloading = catalogBusy(),
         ).showForTv(DialogInterface.BUTTON_NEGATIVE)
     }
 
+    /** 勾选/取消勾选某个曲库；多个同时启用时跨库合并检索。 */
+    private fun toggleCatalog(path: String, enabled: Boolean) {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
+        busy(true, if (enabled) "正在启用曲库..." else "正在停用曲库...")
+        io.execute {
+            val result = runCatching { CatalogRegistry.setEnabled(path, enabled) }
+            val ok = result.isSuccess
+            val count = CatalogRegistry.songCount()
+            main.post {
+                busy(false, "")
+                refreshLibrary(Runnable {
+                    endCatalogSwitch()
+                    onCatalogReady(count, if (ok) (if (enabled) "已启用并保存曲库" else "已停用曲库") else "切换失败：${result.exceptionOrNull()?.message}")
+                })
+            }
+        }
+    }
+
+    private fun removeCatalog(path: String) {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
+        busy(true, "正在移除曲库...")
+        io.execute {
+            val result = runCatching { CatalogRegistry.removeCatalog(path) }
+            val count = CatalogRegistry.songCount()
+            main.post {
+                busy(false, "")
+                refreshLibrary(Runnable {
+                    endCatalogSwitch()
+                    onCatalogReady(count, if (result.isSuccess) "已移除曲库（磁盘文件保留）" else "移除失败：${result.exceptionOrNull()?.message}")
+                    showCatalogManager()
+                })
+            }
+        }
+    }
+
     private fun showCatalogFilePicker(dir: String = duojuBrowseDir) {
+        if (Build.VERSION.SDK_INT >= 23 &&
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQUEST_CATALOG_STORAGE,
+            )
+            return
+        }
         CatalogManagerUi.buildFilePickerDialog(
             context = this,
             startDir = dir,
@@ -3934,26 +3898,30 @@ class MainActivity : AppCompatActivity() {
         ).showForTv(DialogInterface.BUTTON_NEGATIVE)
     }
 
-    /** 选择/更换曲库并持久化；importFirst=true 时导入到应用私有目录防止原文件被移动。 */
+    /** 添加并启用曲库并持久化；importFirst=true 时导入到应用私有目录防止原文件被移动。 */
     private fun useDuojuCatalogFile(file: File, importFirst: Boolean = true) {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
         duojuBrowseDir = file.parentFile?.absolutePath ?: duojuBrowseDir
         busy(true, "正在打开曲库：${file.name}")
         io.execute {
             val result = runCatching {
-                if (importFirst) {
-                    LocalCatalogDb.importDb(file.absolutePath) { msg -> main.post { busy(true, msg) } }
-                } else {
-                    LocalCatalogDb.useDbPath(file.absolutePath, "switch")
-                }
+                val target = if (importFirst) {
+                    LocalCatalogDb.importCatalog(file.absolutePath) { msg -> main.post { busy(true, msg) } }
+                } else file.absolutePath
+                CatalogRegistry.addCatalog(target, if (importFirst) "import" else "switch")
             }
             main.post {
                 busy(false, "")
                 result.fold(
                     onSuccess = { summary ->
                         duojuDbMessage = summary
-                        reloadDuojuCatalog(Runnable { toast("已切换并保存曲库：${file.name}") })
+                        reloadDuojuCatalog(Runnable {
+                            endCatalogSwitch()
+                            toast("已添加并启用曲库：$summary")
+                        })
                     },
                     onFailure = { error ->
+                        endCatalogSwitch()
                         duojuDbMessage = "打开曲库失败：${error.message}"
                         toast(duojuDbMessage)
                         showCatalogFilePicker(duojuBrowseDir)
@@ -3963,18 +3931,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 一键重新扫描并自动启用最新可用曲库（优先保留已持久化的选择）。 */
+    /** 重新扫描常见目录，自动加入新发现的曲库并刷新全部已启用库。 */
     private fun rescanDuojuCatalog() {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
         busy(true, "正在扫描曲库...")
         io.execute {
-            val result = runCatching { LocalCatalogDb.rescanDb() }
+            val result = runCatching { CatalogRegistry.rescan() }
             main.post {
                 busy(false, "")
-                val path = result.getOrNull().orEmpty()
-                if (path.isNotEmpty()) {
-                    duojuDbMessage = "已扫描到曲库：$path（${LocalCatalogDb.songCount()} 首）"
-                    reloadDuojuCatalog(Runnable { toast(duojuDbMessage) })
+                val count = CatalogRegistry.songCount()
+                if (result.isSuccess && count > 0) {
+                    duojuDbMessage = "扫描完成：已启用 ${CatalogRegistry.activeSourcesCount()} 个曲库，共 $count 首"
+                    reloadDuojuCatalog(Runnable {
+                        endCatalogSwitch()
+                        toast(duojuDbMessage)
+                    })
                 } else {
+                    endCatalogSwitch()
                     duojuDbMessage = "没扫描到可识别的 song.db，请把 db 放到 Download 或用「选择曲库文件」手动选"
                     toast(duojuDbMessage)
                     showCatalogManager()
@@ -3984,31 +3957,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDuojuDbDownload() {
-        if (duojuDbDownloading) {
-            toast("曲库正在下载中，请稍候")
+        if (catalogBusy()) {
+            toast("曲库操作进行中，请稍候")
             return
         }
         AlertDialog.Builder(this)
             .setTitle("下载曲库")
-            .setMessage((if (LocalCatalogDb.isOpen()) "重新下载会替换当前多聚曲库。\n" else "") +
-                "从官方接口下载最新曲库？\n约 110MB，支持断点续传。")
+            .setMessage("从官方接口下载最新多聚曲库？\n约 110MB，支持断点续传。\n下载完成后作为新曲库添加并启用，不影响已启用的其他曲库。")
             .setPositiveButton("下载") { _, _ -> startDuojuDbDownload() }
             .setNegativeButton("取消", null)
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
     }
 
+    private fun cancelCatalogDownload() {
+        if (!duojuDbDownloading && !catalogGuideDownloading) return
+        CatalogRegistry.cancelDownload()
+        toast("已请求取消下载")
+    }
+
     private fun startDuojuDbDownload() {
-        if (duojuDbDownloading) return
+        if (!beginCatalogSwitch()) return
         duojuDbDownloading = true
+        endCatalogSwitch() // 下载自身由 duojuDbDownloading 互斥，释放 switch 闸门避免 self-block
         updateDuojuDbMessage("检查在线曲库版本…")
         io.execute {
             try {
-                val meta = LocalCatalogDb.fetchOfficialDbMeta()
-                val ver = meta[0]
-                val url = meta[1]
-                main.post { updateDuojuDbMessage("发现在线曲库 v$ver，开始下载…") }
                 var lastUi = 0L
-                val summary = LocalCatalogDb.downloadDb(url) { progress ->
+                val summary = CatalogRegistry.downloadDuojuDb { progress ->
                     val now = System.currentTimeMillis()
                     if (now - lastUi >= 300L) {
                         lastUi = now
@@ -4017,8 +3992,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 main.post {
                     duojuDbDownloading = false
-                    duojuDbMessage = "下载完成：v$ver，${LocalCatalogDb.songCount()} 首"
-                    reloadDuojuCatalog(Runnable { toast("曲库下载完成 v$ver：$summary") })
+                    duojuDbMessage = "下载完成：$summary"
+                    reloadDuojuCatalog(Runnable { toast("曲库下载完成：$summary") })
                 }
             } catch (e: Exception) {
                 main.post {
@@ -4032,11 +4007,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetDuojuCatalog() {
+        if (catalogBusy()) { toast("曲库操作进行中，请稍候"); return }
         AlertDialog.Builder(this)
             .setTitle("重置曲库")
-            .setMessage("断开多聚本地曲库并恢复官方 Muse 曲库？\n不会删除磁盘上的 db 文件与历史选择。")
+            .setMessage("恢复为仅启用官方 Muse 曲库？\n不会删除磁盘上的 db 文件与历史选择。")
             .setPositiveButton("重置") { _, _ ->
-                LocalCatalogDb.resetDb()
+                CatalogRegistry.resetAll()
                 duojuDbMessage = "已重置曲库，恢复官方 Muse 曲库"
                 toast(duojuDbMessage)
                 initializeDatabase()
@@ -4734,6 +4710,10 @@ class MainActivity : AppCompatActivity() {
                 method == "POST" && path == "/api/v1/catalog/rescan" -> remoteCatalogRescan()
                 method == "GET" && path == "/api/v1/catalog/files" -> remoteCatalogFiles()
                 method == "POST" && path == "/api/v1/catalog/select" -> remoteCatalogSelect(JSONObject(body))
+                method == "POST" && path == "/api/v1/catalog/cancel" -> {
+                    CatalogRegistry.cancelDownload()
+                    remoteOk(JSONObject().put("started", true))
+                }
                 method == "PATCH" && path == "/api/v1/player/audio" -> remoteAudio(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/equalizer" -> remoteEqualizer(JSONObject(body))
                 path.startsWith("/api/v1/queue/") && method in arrayOf("PATCH", "DELETE") -> {
@@ -4762,20 +4742,46 @@ class MainActivity : AppCompatActivity() {
             // 曲库状态(手机端据此显示就绪/下载引导与实时进度)
             put("catalog", JSONObject().apply {
                 put("ready", library.muse.isAvailable())
-                put("downloading", catalogGuideDownloading || duojuDbDownloading)
+                put("downloading", catalogBusy())
                 put("progress", catalogGuideProgress ?: JSONObject.NULL)
                 put("status", catalogGuideMessage.ifEmpty { if (library.muse.isAvailable()) "曲库已就绪" else "曲库未初始化" })
                 put("songCount", catalogSongCount)
                 put("engine", catalogEngine)
-                put("selectedName", LocalCatalogDb.recentCatalogs().firstOrNull()?.first.orEmpty())
-                put("selectedPath", LocalCatalogDb.selectedPath())
+                val enabled = CatalogRegistry.catalogs().filter { it.enabled }
+                put("selectedName", enabled.joinToString(" + ") { it.name })
+                put("selectedPath", CatalogRegistry.selectedPath())
+                put("enabledCount", enabled.size)
+                val arr = JSONArray()
+                for (item in CatalogRegistry.catalogs()) {
+                    arr.put(JSONObject()
+                        .put("name", item.name)
+                        .put("path", item.path)
+                        .put("kind", item.kind)
+                        .put("enabled", item.enabled)
+                        .put("available", item.available)
+                        .put("songCount", item.songCount))
+                }
+                put("catalogs", arr)
             })
         }
     }
 
-    /** 手机端列出可切换的曲库文件（扫描候选 + 历史选择），供「更换曲库」使用。 */
+    /** 手机端列出可切换的曲库文件（已添加曲库 + 扫描候选），供「多库并用」勾选使用。 */
     private fun remoteCatalogFiles(): LocalRemoteServer.ApiResponse {
-        val active = LocalCatalogDb.activePath()
+        val added = CatalogRegistry.catalogs()
+        val addedPaths = added.map { it.path }.toSet()
+        val list = JSONArray()
+        for (item in added) {
+            list.put(JSONObject()
+                .put("name", item.name)
+                .put("path", item.path)
+                .put("kind", item.kind)
+                .put("size", if (item.kind == "official") 0L else runCatching { File(item.path).length() }.getOrDefault(0L))
+                .put("enabled", item.enabled)
+                .put("available", item.available)
+                .put("songCount", item.songCount)
+                .put("added", true))
+        }
         val found = LinkedHashMap<String, File>()
         runCatching { LocalCatalogDb.scanCandidates() }
             .getOrDefault(emptyList())
@@ -4784,37 +4790,49 @@ class MainActivity : AppCompatActivity() {
             val f = File(path)
             if (f.isFile && !found.containsKey(path)) found[path] = f
         }
-        val list = JSONArray()
-        for (f in found.values) {
+        for ((path, f) in found) {
+            if (path in addedPaths) continue
             list.put(JSONObject()
                 .put("name", f.name)
-                .put("path", f.absolutePath)
+                .put("path", path)
+                .put("kind", "local")
                 .put("size", f.length())
-                .put("active", f.absolutePath == active))
+                .put("enabled", false)
+                .put("available", true)
+                .put("songCount", 0)
+                .put("added", false))
         }
-        return remoteOk(JSONObject().put("files", list).put("active", active))
+        return remoteOk(JSONObject().put("files", list).put("active", CatalogRegistry.activePath()))
     }
 
-    /** 手机端选择/更换曲库并持久化；仅允许切换到已扫描或历史记录中的曲库文件。 */
+    /** 手机端勾选/取消勾选曲库；全新文件自动添加并启用（全部持久化）。 */
     private fun remoteCatalogSelect(json: JSONObject): LocalRemoteServer.ApiResponse {
+        if (catalogBusy()) return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
         val requested = json.optString("path", "").trim()
         if (requested.isEmpty()) return remoteError(400, "BAD_REQUEST", "缺少曲库路径")
-        val allowed = runCatching { LocalCatalogDb.scanCandidates().map { it.absolutePath } }
-            .getOrDefault(emptyList()).toSet() +
-            LocalCatalogDb.recentCatalogs().map { it.second }.toSet()
+        val enable = if (json.has("enabled")) json.optBoolean("enabled", true) else true
         val canonical = runCatching { File(requested).canonicalPath }.getOrDefault(requested)
-        if (canonical !in allowed) {
-            return remoteError(403, "NOT_ALLOWED", "请选择已扫描或历史记录中的曲库文件")
+        val known = CatalogRegistry.catalogs().any { it.path == canonical }
+        val allowed = known || runCatching { LocalCatalogDb.scanCandidates().map { it.absolutePath } }
+            .getOrDefault(emptyList()).toSet().contains(requested) ||
+            LocalCatalogDb.recentCatalogs().any { it.second == requested }
+        if (!allowed) return remoteError(403, "NOT_ALLOWED", "请选择已扫描或历史记录中的曲库文件")
+        main.post {
+            if (known) {
+                toggleCatalog(canonical, enable)
+            } else {
+                val target = File(requested)
+                useDuojuCatalogFile(target, importFirst = true)
+            }
         }
-        main.post { useDuojuCatalogFile(File(canonical), importFirst = false) }
         return remoteOk(JSONObject().put("started", true).put("path", canonical))
     }
 
     /** 手机端触发曲库下载：muse=官方 Muse 曲库，duoju=多聚本地曲库。 */
     private fun remoteCatalogAction(json: JSONObject): LocalRemoteServer.ApiResponse {
         val source = json.optString("source", "muse")
-        if (catalogGuideDownloading || duojuDbDownloading) {
-            return remoteOk(JSONObject().put("started", false).put("message", "曲库正在下载中"))
+        if (catalogBusy()) {
+            return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
         }
         main.post {
             if (source == "duoju") startDuojuDbDownload() else startMuseDbDownload()
@@ -4824,6 +4842,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 手机端触发重新扫描曲库文件。 */
     private fun remoteCatalogRescan(): LocalRemoteServer.ApiResponse {
+        if (catalogBusy()) return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
         main.post { rescanDuojuCatalog() }
         return remoteOk(JSONObject().put("started", true))
     }
@@ -9913,7 +9932,7 @@ class MainActivity : AppCompatActivity() {
                 SettingsEntry(
                     R.drawable.ott_ic_data_upgrade,
                     "本地曲库管理",
-                    LocalCatalogDb.selectionSummary(),
+                    CatalogRegistry.selectionSummary(),
                     "选择 / 更换",
                 ) { showCatalogManager() },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
@@ -9963,7 +9982,7 @@ class MainActivity : AppCompatActivity() {
                         "曲库",
                         "数据库 $count 首  本地已下载 $downloaded 首  ·  ${DatabaseBootstrapper.SYNC_TTL_DAYS} 天同步: $syncText",
                     )
-                    adapter.updateSubtitle("本地曲库管理", LocalCatalogDb.selectionSummary())
+                    adapter.updateSubtitle("本地曲库管理", CatalogRegistry.selectionSummary())
                 }
             }
         }
@@ -10165,130 +10184,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetDatabaseFromMuse() {
-        showDatabaseLoading(true, "正在重置数据库...", null)
-        io.execute {
-            library.muse.close()
-            MuseDatabase.defaultDbFile().delete()
-            val result = DatabaseBootstrapper.download(::showDatabaseDownloadProgress)
-            val opened = result.isSuccess && library.muse.open()
-            main.post {
-                if (opened) {
-                    showDatabaseLoading(false, "", null)
-                    toast("数据库重置完成")
-                    showSettingsSection(1, false)
-                } else {
-                    showDatabaseLoadingFailure("数据库重置失败：${result.exceptionOrNull()?.message.orEmpty()}")
-                }
-            }
-        }
+        if (catalogBusy()) { toast("曲库操作进行中，请稍候"); return }
+        // 先清除多库持久化选择，避免官方库下载后 open() 又激活旧的多聚曲库；
+        // 再走非阻塞官方曲库下载流程（进度显示在引导卡，不挡界面）。
+        CatalogRegistry.resetAll()
+        library.muse.close()
+        runCatching { MuseDatabase.defaultDbFile().delete() }
+        startMuseDbDownload()
     }
 
-    private fun showDatabaseLoading(show: Boolean, message: String, progressValue: Int?) {
-        if (!show) {
-            databaseLoadingOverlay?.visibility = View.GONE
-            return
-        }
-        if (databaseLoadingOverlay == null) {
-            val root = findViewById<FrameLayout>(R.id.layout_root)
-            val overlay = FrameLayout(this).apply {
-                setBackgroundColor(Color.rgb(24, 17, 45))
-                isClickable = true
-                isFocusable = true
-                UiCompat.setElevation(this, dp(30).toFloat())
-            }
-            // 启动加载遮罩铺满整屏: 不允许被焦点/按下填充覆盖, 否则点击启动界面会整屏变纯色。
-            TvFocusStyler.suppressFill(overlay)
-            val center = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                addView(ImageView(this@MainActivity).apply {
-                    setImageResource(R.drawable.ktv_logo)
-                    scaleType = ImageView.ScaleType.CENTER_INSIDE
-                }, LinearLayout.LayoutParams(dp(112), dp(112)))
-                addView(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        ProgressBar(this@MainActivity, null, 0, R.style.LoadingProgressBar)
-                    } else {
-                        // Android 4.4 没有带 defStyleRes 的 4 参构造器(API 21 引入),
-                        // 手动套用 LoadingProgressBar 里同样的 indeterminate drawable。
-                        ProgressBar(this@MainActivity).apply {
-                            indeterminateDrawable = ContextCompat.getDrawable(this@MainActivity, R.anim.loading_anim)
-                        }
-                    },
-                    LinearLayout.LayoutParams(dp(54), dp(54)).apply { topMargin = dp(22) },
-                )
-                databaseLoadingText = TextView(this@MainActivity).apply {
-                    textSize = 20f
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    setPadding(dp(20), dp(18), dp(20), dp(12))
-                }
-                addView(databaseLoadingText, LinearLayout.LayoutParams(dp(620), -2))
-                databaseLoadingProgress = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100
-                    progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
-                }
-                addView(databaseLoadingProgress, LinearLayout.LayoutParams(dp(620), dp(10)))
-                databaseRetryButton = TextView(this@MainActivity).apply {
-                    text = "重试"
-                    textSize = 19f
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.rgb(45, 20, 65))
-                    isClickable = true
-                    isFocusable = true
-                    visibility = View.GONE
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(12).toFloat()
-                        setColor(Color.rgb(255, 204, 92))
-                    }
-                }
-                addView(databaseRetryButton, LinearLayout.LayoutParams(dp(180), dp(54)).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    topMargin = dp(24)
-                })
-            }
-            overlay.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-            root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-            databaseLoadingOverlay = overlay
-        }
-        // ⚠️ 这里是**每次进度刷新都会走**的路径（曲库下载 430MB）。必须做到「只在真正变化时
-        // 才改 View、且不做重排」：早先的实现每次都 setText + 改 progress + setOnClickListener(null)
-        // + bringToFront()（整棵视图树 requestLayout），把主线程压死 → 界面卡死、下载也变慢。
-        val overlay = databaseLoadingOverlay ?: return
-        if (overlay.visibility != View.VISIBLE) {
-            overlay.visibility = View.VISIBLE
-            overlay.bringToFront()
-        }
-        val textView = databaseLoadingText
-        if (textView != null && textView.text?.toString() != message) {
-            textView.text = message
-        }
-        val bar = databaseLoadingProgress
-        if (bar != null) {
-            val wanted = if (progressValue == null) View.INVISIBLE else View.VISIBLE
-            if (bar.visibility != wanted) bar.visibility = wanted
-            val percent = progressValue ?: 0
-            if (bar.progress != percent) bar.progress = percent
-        }
-        val retry = databaseRetryButton
-        if (retry != null && retry.visibility == View.VISIBLE) {
-            retry.visibility = View.GONE
-            retry.isEnabled = true
-            retry.setOnClickListener(null)
-        }
-    }
-
-    private fun showDatabaseLoadingFailure(message: String) {
-        showDatabaseLoading(true, "$message\n请检查网络或空间后重试", null)
-        databaseRetryButton?.apply {
-            visibility = View.VISIBLE
-            setOnClickListener {
-                isEnabled = false
-                initializeDatabase()
-            }
-            requestFocus()
-        }
-    }
 
     // ===== 设置子功能 (新Tab版) =====
     private fun dialogSingleChoiceGroup(
@@ -11480,6 +11384,11 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CATALOG_STORAGE && grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        ) {
+            showCatalogFilePicker(duojuBrowseDir)
+        }
         if (requestCode == 10 && grantResults.isNotEmpty() &&
             grantResults.all { it == PackageManager.PERMISSION_GRANTED }
         ) {
@@ -11924,6 +11833,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_CATALOG_URL = "catalog_url"
         private const val KEY_SHOW_MOBILE_QR = "show_mobile_qr"
         private const val REQUEST_MIC_PERMISSION = 12
+        private const val REQUEST_CATALOG_STORAGE = 13
+        private const val REQUEST_SAF_CATALOG = 14
 
         private const val TAG = "MainActivity"
     }

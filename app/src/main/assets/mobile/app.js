@@ -5,7 +5,7 @@ const uiState = {
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: "",
-  catalog: null, catalogWasReady: true, catalogPath: ""
+  catalog: null, catalogWasReady: true, catalogPath: "", enabledCount: 0
 };
 
 function escapeHtml(value) {
@@ -149,10 +149,18 @@ function renderCatalog(catalog) {
       pct.textContent = value + "%";
     }
   }
-  $$("[data-catalog-action]").forEach((button) => { button.disabled = downloading; });
-  setText("#catalogSelected", catalog.selectedName || "未选择");
-  if (catalog.selectedPath && catalog.selectedPath !== uiState.catalogPath) {
-    uiState.catalogPath = catalog.selectedPath;
+  $$("[data-catalog-action]").forEach((button) => {
+    button.disabled = downloading && button.dataset.catalogAction !== "cancel";
+  });
+  const cancelBtn = $('[data-catalog-action="cancel"]');
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !downloading);
+  setText("#catalogSelected", catalog.enabledCount
+    ? `${catalog.enabledCount} 个已启用 · ${catalog.selectedName || ""}`
+    : "未启用曲库");
+  if ((catalog.selectedPath || "") !== uiState.catalogPath ||
+      (catalog.enabledCount || 0) !== uiState.enabledCount) {
+    uiState.catalogPath = catalog.selectedPath || "";
+    uiState.enabledCount = catalog.enabledCount || 0;
     if ($("#catalog")?.classList.contains("active")) loadCatalogFiles();
   }
   if (ready && !wasReady) {
@@ -170,9 +178,8 @@ async function loadCatalogFiles() {
   try {
     const data = await api("/api/v1/catalog/files");
     const files = data.files || [];
-    setText("#catalogSelected", data.active ? "已保存当前选择" : "未选择");
     box.innerHTML = files.length
-      ? files.map((f) => `<button type="button" class="catalog-file${f.active ? " active" : ""}" data-catalog-path="${encodeURIComponent(f.path)}"><span class="file-mark">${f.active ? "✓" : "♫"}</span><span class="file-info"><b>${escapeHtml(f.name)}</b><small>${escapeHtml(f.path)}</small></span><span class="file-size">${formatSize(f.size)}</span></button>`).join("")
+      ? files.map((f) => `<button type="button" class="catalog-file${f.enabled ? " active" : ""}" data-catalog-path="${encodeURIComponent(f.path)}" data-enabled="${f.enabled ? "true" : "false"}"><span class="file-mark">${f.enabled ? "☑" : "☐"}</span><span class="file-info"><b>${escapeHtml(f.name)}${f.songCount ? ` (${f.songCount} 首)` : ""}</b><small>${escapeHtml(f.path)}</small></span><span class="file-size">${f.added ? (f.enabled ? "已启用" : "已停用") : "点击添加"}</span></button>`).join("")
       : '<div class="empty compact">未扫描到曲库文件，可在电视端「选择曲库文件」手动添加</div>';
   } catch (error) {
     box.innerHTML = '<div class="empty compact">读取曲库列表失败</div>';
@@ -393,12 +400,14 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.catalogAction) {
     const action = button.dataset.catalogAction;
     try {
-      const path = action === "rescan" ? "/api/v1/catalog/rescan" : "/api/v1/catalog/download";
-      const payload = action === "rescan" ? "{}" : JSON.stringify({ source: action });
+      const path = action === "rescan" ? "/api/v1/catalog/rescan"
+        : (action === "cancel" ? "/api/v1/catalog/cancel" : "/api/v1/catalog/download");
+      const payload = action === "rescan" || action === "cancel" ? "{}" : JSON.stringify({ source: action });
       const data = await api(path, { method: "POST", body: payload });
       toast(data.started
-        ? (action === "rescan" ? "已开始重新扫描曲库" : "已开始在电视端下载曲库")
-        : (data.message || "曲库正在下载中"));
+        ? (action === "rescan" ? "已开始重新扫描曲库"
+          : (action === "cancel" ? "已请求取消下载" : "已开始在电视端下载曲库"))
+        : (data.message || "曲库操作进行中"));
       if (action === "rescan") setTimeout(loadCatalogFiles, 1500);
       refresh();
     } catch (error) { toast(error.message); }
@@ -406,8 +415,9 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.catalogPath) {
     try {
       const selected = decodeURIComponent(button.dataset.catalogPath);
-      const data = await api("/api/v1/catalog/select", { method: "POST", body: JSON.stringify({ path: selected }) });
-      toast(data.started ? "已切换曲库并自动保存" : "切换失败");
+      const enable = button.dataset.enabled !== "true";
+      const data = await api("/api/v1/catalog/select", { method: "POST", body: JSON.stringify({ path: selected, enabled: enable }) });
+      toast(data.started ? (enable ? "已启用并保存曲库" : "已停用曲库") : "切换失败");
       setTimeout(loadCatalogFiles, 1200);
       refresh();
     } catch (error) { toast(error.message); }

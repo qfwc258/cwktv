@@ -36,8 +36,7 @@ android {
         vectorDrawables.useSupportLibrary = true
     }
 
-    // 签名配置：优先使用本仓库自带的 cwktv 原签名密钥（供 GitHub Actions 云编译），
-    // 本地无 signing/kj.keystore 时回退到仓库上一级的 ktv_keystore.jks。
+    // 签名配置:优先使用 cwktv 仓库内的原签名密钥，保证与原版签名指纹一致
     signingConfigs {
         release {
             def cwktvKeystore = rootProject.file("signing/kj.keystore")

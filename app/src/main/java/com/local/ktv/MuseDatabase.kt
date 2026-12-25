@@ -12,16 +12,17 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
     private var database: SQLiteDatabase? = null
     private var available = false
     private var cdnPath = DEFAULT_CDN_PATH
-    /** 用户通过「选择曲库文件 / 下载曲库 / 重新扫描曲库」选中的多聚 KTV 本地曲库。 */
-    private var compat: LocalCatalogDb? = null
+    /** 多曲库聚合中心：官方 Muse 与多个本地 .db 可同时启用、合并检索。 */
+    private var compat: CatalogRegistry? = null
 
     fun open(): Boolean {
-        if (database != null) return isAvailable()
-        // 外部多聚曲库优先：只在用户显式选择过有效曲库时接管，点「重置曲库」即恢复 Muse 曲库。
-        if (initialSourceFile == null && runCatching { LocalCatalogDb.activate() }.getOrDefault(false)) {
-            compat = LocalCatalogDb
+        if (database != null || compat != null) return isAvailable()
+        // 多曲库模式：由 CatalogRegistry 统一打开全部已启用曲库（官方 + 多个本地库）。
+        // 其内部官方实例以 initialSourceFile != null 构造，不会递归回到此分支。
+        if (initialSourceFile == null && runCatching { CatalogRegistry.activateAll() }.getOrDefault(false)) {
+            compat = CatalogRegistry
             available = true
-            sourceFile = File(LocalCatalogDb.activePath())
+            sourceFile = CatalogRegistry.primaryFile()
             return true
         }
         val file = (sourceFile?.takeIf { it.exists() } ?: findDatabaseFile()) ?: return false
@@ -46,7 +47,7 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         cdnPath = DEFAULT_CDN_PATH
     }
 
-    fun isAvailable(): Boolean = available && database?.isOpen == true
+    fun isAvailable(): Boolean = available && (compat != null || database?.isOpen == true)
 
     fun dbFile(): File? = sourceFile
 

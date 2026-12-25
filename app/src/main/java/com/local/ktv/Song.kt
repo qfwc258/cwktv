@@ -67,6 +67,8 @@ class Song {
         pOrigin?.let { put("pOrigin", it) }
         pAccomp?.let { put("pAccomp", it) }
         oModeChannels?.let { put("oModeChannels", it) }
+        // 多库并用时必须保存来源库，否则重启后队列/收藏中的歌曲取址会退回默认库而串歌。
+        catalogPath?.let { put("catalogPath", it) }
     }
 
     fun displayTitle(): String = "${title.orEmpty()}  -  ${singer.orEmpty()}"
@@ -98,6 +100,11 @@ class Song {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is Song) return false
+        // 多库并用时不同来源库可能有相同编号：来源库明确且不同则视为两首歌，
+        // 否则已点去重/删除会把另一库的同编号歌曲误判为同一首。
+        val c1 = catalogPath.orEmpty()
+        val c2 = other.catalogPath.orEmpty()
+        if (c1.isNotEmpty() && c2.isNotEmpty() && c1 != c2) return false
         if (id != null && id == other.id) return true
         if (filename != null && filename == other.filename) return true
         if (path != null && path == other.path) return true
@@ -174,6 +181,7 @@ class Song {
             pOrigin = json.optNullableString("pOrigin")
             pAccomp = json.optNullableString("pAccomp")
             oModeChannels = json.optNullableString("oModeChannels")
+            catalogPath = json.optNullableString("catalogPath")
         }
 
         private fun JSONObject.optNullableString(key: String): String? =

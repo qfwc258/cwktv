@@ -708,6 +708,19 @@ object CatalogRegistry {
         ) }.size
     }
 
+    /** 按「编号 + 来源库路径哈希」定位歌曲（客户端跨库唯一 id 的还原入口）。 */
+    fun songByCatalogHash(songId: String, catalogHash: String): Song? = withRead {
+        for (src in sources) {
+            if (Integer.toHexString(src.path.hashCode()) != catalogHash) continue
+            val found = runCatching {
+                src.on({ it.songById(songId) }, { it.songById(songId) })
+            }.getOrNull() ?: continue
+            found.catalogPath = src.path
+            return@withRead found
+        }
+        null
+    }
+
     fun songById(songId: String?): Song? {
         if (songId.isNullOrEmpty()) return null
         return withRead {

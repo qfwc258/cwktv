@@ -478,7 +478,8 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val args = ArrayList<String>()
         val cond = nameCondition(q, args)
         val langCond = languageCondition(language, args)
-        args += limit.toString(); args += offset.toString()
+        // 注意：query() 会把 LIMIT/OFFSET 作为字面量拼进 SQL，args 只能放 WHERE 的占位符值。
+        // 之前这里多追加了 limit/offset，导致绑定参数个数不匹配、查询被 runCatching 吞掉永远返回空。
         return query("$cond${if (langCond.isEmpty()) "" else " AND $langCond"}",
             args.toTypedArray(), orderByHot(), limit, offset)
     }
@@ -497,7 +498,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
         if (q.isEmpty()) return hotSongs(offset, limit)
         val args = ArrayList<String>()
         val cond = singerCondition(q, args)
-        args += limit.toString(); args += offset.toString()
         return query(cond, args.toTypedArray(), orderByHot(), limit, offset)
     }
 
@@ -640,7 +640,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
             val nameCond = nameCondition(q, args)
             "$cond AND $nameCond"
         }
-        args += limit.toString(); args += offset.toString()
         return query(where, args.toTypedArray(), orderByHot(), limit, offset)
     }
 
@@ -658,7 +657,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun songsBySingerName(singerName: String, offset: Int, limit: Int): MutableList<Song> {
         val args = ArrayList<String>()
         val cond = singerWhere(singerName, args)
-        args += limit.toString(); args += offset.toString()
         return query(cond, args.toTypedArray(), orderByHot(), limit, offset)
     }
 

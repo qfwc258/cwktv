@@ -808,12 +808,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 用户主动触发的官方曲库下载：进度显示在引导卡，完成后启用官方库并与本地库并用。 */
-    private fun startMuseDbDownload() {
+    private fun startMuseDbDownload(): Boolean {
         if (!synchronized(catalogLock) {
             if (catalogBusy()) false else { catalogGuideDownloading = true; true }
         }) {
             toast("曲库操作进行中，请稍候")
-            return
+            return false
         }
         catalogGuideDismissed = false
         updateCatalogGuide("正在检查官方曲库版本…", null, true)
@@ -857,6 +857,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        return true
     }
 
     /** 曲库可用后的统一收尾：刷新列表、隐藏引导、释放启动随机播放。 */
@@ -899,10 +900,10 @@ class MainActivity : AppCompatActivity() {
         }
         val root = findViewById<FrameLayout>(R.id.layout_root) ?: return
         val guide = catalogGuide ?: CatalogGuideView(this, object : CatalogGuideView.Actions {
-            override fun onDownloadMuse() = startMuseDbDownload()
+            override fun onDownloadMuse() { startMuseDbDownload() }
             override fun onDownloadDuoju() = confirmDuojuDbDownload()
             override fun onPickFile() = showCatalogFilePicker(duojuBrowseDir)
-            override fun onRescan() = rescanDuojuCatalog()
+            override fun onRescan() { rescanDuojuCatalog() }
             override fun onDismiss() {
                 catalogGuideDismissed = true
                 hideCatalogGuide()
@@ -3849,19 +3850,27 @@ class MainActivity : AppCompatActivity() {
 
     /** 重新加载曲库（让 MuseDatabase 切换到已选中的多聚本地曲库）并刷新界面。 */
     private fun reloadDuojuCatalog(after: Runnable? = null) {
+        // 重载期间同样属于曲库互斥操作：否则刚下载完立刻再点其它下载/切换，
+        // 会在曲库关闭重建的间隙并发访问 SQLite。
+        catalogReloading = true
         busy(true, "正在加载本地曲库...")
         io.execute {
-            library.muse.close()
-            val ok = library.muse.open()
-            val count = if (ok) library.muse.songCount() else 0
-            if (ok) warmRemoteBrowseCache(count)
+            val ok = runCatching {
+                library.muse.close()
+                library.muse.open()
+            }.getOrDefault(false)
+            val count = if (ok) runCatching { library.muse.songCount() }.getOrDefault(0) else 0
+            if (ok) runCatching { warmRemoteBrowseCache(count) }
             main.post {
+                catalogReloading = false
                 busy(false, "")
                 if (ok) {
                     onCatalogReady(count, "曲库就绪：$count 首") {
-                                        after?.run()
+                        after?.run()
                     }
                 } else {
+                    // 失败时必须释放切换闸门，否则之后所有曲库操作都会被「曲库操作进行中」永久挡住。
+                    endCatalogSwitch()
                     toast("曲库加载失败")
                     updateCatalogGuide("曲库加载失败，请重新选择或重置曲库", null, false)
                 }
@@ -3875,10 +3884,12 @@ class MainActivity : AppCompatActivity() {
 
     private val catalogLock = Any()
     @Volatile private var catalogSwitching = false
+    /** 曲库重载（关闭并重新打开聚合引擎）进行中，属曲库互斥范围。 */
+    @Volatile private var catalogReloading = false
 
-    /** 统一的曲库互斥闸门：下载/导入/切换/扫描不可并发，避免写坏数据库或状态错乱。 */
+    /** 统一的曲库互斥闸门：下载/导入/切换/扫描/重载不可并发，避免写坏数据库或状态错乱。 */
     private fun catalogBusy(): Boolean =
-        catalogGuideDownloading || duojuDbDownloading || catalogSwitching
+        catalogGuideDownloading || duojuDbDownloading || catalogSwitching || catalogReloading
 
     private fun beginCatalogSwitch(): Boolean = synchronized(catalogLock) {
         if (catalogBusy()) false else { catalogSwitching = true; true }
@@ -3910,8 +3921,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 勾选/取消勾选某个曲库；多个同时启用时跨库合并检索。 */
-    private fun toggleCatalog(path: String, enabled: Boolean) {
-        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
+    private fun toggleCatalog(path: String, enabled: Boolean): Boolean {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return false }
         busy(true, if (enabled) "正在启用曲库..." else "正在停用曲库...")
         io.execute {
             val result = runCatching { CatalogRegistry.setEnabled(path, enabled) }
@@ -3925,6 +3936,7 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         }
+        return true
     }
 
     private fun removeCatalog(path: String) {
@@ -3976,8 +3988,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 添加并启用曲库并持久化；importFirst=true 时导入到应用私有目录防止原文件被移动。 */
-    private fun useDuojuCatalogFile(file: File, importFirst: Boolean = true) {
-        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
+    private fun useDuojuCatalogFile(file: File, importFirst: Boolean = true): Boolean {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return false }
         duojuBrowseDir = file.parentFile?.absolutePath ?: duojuBrowseDir
         busy(true, "正在打开曲库：${file.name}")
         io.execute {
@@ -4006,11 +4018,12 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+        return true
     }
 
     /** 重新扫描常见目录，自动加入新发现的曲库并刷新全部已启用库。 */
-    private fun rescanDuojuCatalog() {
-        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
+    private fun rescanDuojuCatalog(): Boolean {
+        if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return false }
         busy(true, "正在扫描曲库...")
         io.execute {
             val result = runCatching { CatalogRegistry.rescan() }
@@ -4031,6 +4044,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        return true
     }
 
     private fun confirmDuojuDbDownload() {
@@ -4053,10 +4067,10 @@ class MainActivity : AppCompatActivity() {
         toast("已请求取消下载")
     }
 
-    private fun startDuojuDbDownload() {
+    private fun startDuojuDbDownload(): Boolean {
         if (!beginCatalogSwitch()) {
             toast("曲库操作进行中，请稍候")
-            return
+            return false
         }
         duojuDbDownloading = true
         endCatalogSwitch() // 下载自身由 duojuDbDownloading 互斥，释放 switch 闸门避免 self-block
@@ -4088,6 +4102,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        return true
     }
 
     private fun resetDuojuCatalog() {
@@ -5028,9 +5043,31 @@ class MainActivity : AppCompatActivity() {
         return remoteOk(JSONObject().put("files", list).put("active", CatalogRegistry.activePath()))
     }
 
+    /**
+     * 在主线程执行曲库启动动作并等待真实 started 结果。
+     * 之前远程接口先看 catalogBusy() 就返回 started=true、再 main.post 启动，
+     * 实际被互斥挡下时客户端仍提示「已开始下载」，表现为点了下载没反应。
+     */
+    private fun runCatalogStartOnMain(block: () -> Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val result = java.util.concurrent.atomic.AtomicBoolean(false)
+        main.post {
+            try {
+                result.set(block())
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(1500, TimeUnit.MILLISECONDS)) {
+            Log.w(TAG, "runCatalogStartOnMain timeout, request queued")
+            return true
+        }
+        return result.get()
+    }
+
     /** 手机端勾选/取消勾选曲库；全新文件自动添加并启用（全部持久化）。 */
     private fun remoteCatalogSelect(json: JSONObject): LocalRemoteServer.ApiResponse {
-        if (catalogBusy()) return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
         val requested = json.optString("path", "").trim()
         if (requested.isEmpty()) return remoteError(400, "BAD_REQUEST", "缺少曲库路径")
         val enable = if (json.has("enabled")) json.optBoolean("enabled", true) else true
@@ -5040,34 +5077,34 @@ class MainActivity : AppCompatActivity() {
             .getOrDefault(emptyList()).toSet().contains(requested) ||
             LocalCatalogDb.recentCatalogs().any { it.second == requested }
         if (!allowed) return remoteError(403, "NOT_ALLOWED", "请选择已扫描或历史记录中的曲库文件")
-        main.post {
+        val started = runCatalogStartOnMain {
             if (known) {
                 toggleCatalog(canonical, enable)
             } else {
-                val target = File(requested)
-                useDuojuCatalogFile(target, importFirst = true)
+                // 扫描/历史列表里的文件直接按原路径添加启用，不再整库复制到私有目录，
+                // 避免反复点击产生多份同库副本（与电视端扫描结果列表行为一致）。
+                useDuojuCatalogFile(File(requested), importFirst = false)
             }
         }
-        return remoteOk(JSONObject().put("started", true).put("path", canonical))
+        return remoteOk(JSONObject().put("started", started).put("path", canonical)
+            .put("message", if (started) "操作已开始" else "曲库操作进行中，请稍候"))
     }
 
     /** 手机端触发曲库下载：muse=官方 Muse 曲库，duoju=多聚本地曲库。 */
     private fun remoteCatalogAction(json: JSONObject): LocalRemoteServer.ApiResponse {
         val source = json.optString("source", "muse")
-        if (catalogBusy()) {
-            return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
-        }
-        main.post {
+        val started = runCatalogStartOnMain {
             if (source == "duoju") startDuojuDbDownload() else startMuseDbDownload()
         }
-        return remoteOk(JSONObject().put("started", true).put("source", source))
+        return remoteOk(JSONObject().put("started", started).put("source", source)
+            .put("message", if (started) "已开始在电视端下载曲库" else "曲库操作进行中，请稍候"))
     }
 
     /** 手机端触发重新扫描曲库文件。 */
     private fun remoteCatalogRescan(): LocalRemoteServer.ApiResponse {
-        if (catalogBusy()) return remoteOk(JSONObject().put("started", false).put("message", "曲库操作进行中"))
-        main.post { rescanDuojuCatalog() }
-        return remoteOk(JSONObject().put("started", true))
+        val started = runCatalogStartOnMain { rescanDuojuCatalog() }
+        return remoteOk(JSONObject().put("started", started)
+            .put("message", if (started) "已开始重新扫描曲库" else "曲库操作进行中，请稍候"))
     }
 
     /** 均衡器状态 + 本机支持的频段(供远程页面渲染)。 */
@@ -5149,15 +5186,25 @@ class MainActivity : AppCompatActivity() {
                 runCatching { JSONObject(json) }.getOrNull()?.let { return it }
             }
         }
-        val songs = if (library.muse.isAvailable() && keyword.isNotBlank()) {
-            if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
-            else library.muse.searchSongs(keyword, offset, pageSize + 1)
-        } else {
-            library.allSongs().asSequence().filter { song ->
-                isVisibleSong(song) && keyword.isNotBlank() && if (type == "singer") {
+        val useMuse = library.muse.isAvailable()
+        val songs = when {
+            keyword.isBlank() -> mutableListOf<Song>()
+            useMuse || CatalogRegistry.isOpen() -> {
+                // 重载瞬间 library.muse 暂时关闭时直接查聚合中心，避免客户端搜索返回空结果。
+                val viaCatalog = !useMuse
+                if (type == "singer") {
+                    if (viaCatalog) CatalogRegistry.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
+                    else library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
+                } else {
+                    if (viaCatalog) CatalogRegistry.searchSongs(keyword, offset, pageSize + 1)
+                    else library.muse.searchSongs(keyword, offset, pageSize + 1)
+                }
+            }
+            else -> library.allSongs().asSequence().filter { song ->
+                isVisibleSong(song) && if (type == "singer") {
                     song.singer.orEmpty().contains(keyword, true)
                 } else {
-                    (song.title + " " + song.pinyin).contains(keyword, true)
+                    (song.title.orEmpty() + " " + song.pinyin.orEmpty()).contains(keyword, true)
                 }
             }.drop(offset).take(pageSize + 1).toMutableList()
         }
@@ -5165,7 +5212,7 @@ class MainActivity : AppCompatActivity() {
         val pageSongs = songs.take(pageSize)
         val array = JSONArray()
         pageSongs.forEach { song ->
-            remoteSongCache[stableId(song)] = song
+            remoteSongCache[remoteSongId(song)] = song
             array.put(songJson(song))
         }
         while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
@@ -5181,6 +5228,8 @@ class MainActivity : AppCompatActivity() {
         val offset = (page - 1) * pageSize
         val songs = if (library.muse.isAvailable()) {
             library.muse.hotSongs(offset, pageSize + 1)
+        } else if (CatalogRegistry.isOpen()) {
+            CatalogRegistry.hotSongs(offset, pageSize + 1)
         } else {
             library.allSongs().asSequence().filter(::isVisibleSong)
                 .sortedByDescending { it.playCount }.drop(offset).take(pageSize + 1).toMutableList()
@@ -5188,7 +5237,7 @@ class MainActivity : AppCompatActivity() {
         val hasMore = songs.size > pageSize
         val array = JSONArray()
         songs.take(pageSize).forEach { song ->
-            remoteSongCache[stableId(song)] = song
+            remoteSongCache[remoteSongId(song)] = song
             array.put(songJson(song))
         }
         while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
@@ -5205,9 +5254,9 @@ class MainActivity : AppCompatActivity() {
     private fun remoteOrder(json: JSONObject): LocalRemoteServer.ApiResponse {
         val id = json.optString("songId").trim()
         if (id.isEmpty()) return remoteError(400, "MISSING_SONG_ID", "缺少歌曲 ID")
-        val song = remoteSongCache[id] ?: library.allSongs().firstOrNull { stableId(it) == id }
+        val song = findRemoteSong(id)
             ?: return remoteError(404, "SONG_NOT_FOUND", "歌曲不存在或搜索结果已过期")
-        if (orderQueue?.any { stableId(it) == id } == true) {
+        if (orderQueue?.any { remoteSongId(it) == id } == true) {
             return remoteError(409, "ALREADY_QUEUED", "歌曲已在已点列表中")
         }
         main.post {
@@ -5219,9 +5268,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
-        val song = orderQueue?.firstOrNull { stableId(it) == id }
+        val song = orderQueue?.firstOrNull { remoteSongId(it) == id }
             ?: return remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
-        if (stableId(currentSong ?: song) == id && currentSong != null) {
+        val now = currentSong
+        if (now != null && remoteSongId(now) == remoteSongId(song)) {
             return remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
         }
         main.post {
@@ -5286,10 +5336,34 @@ class MainActivity : AppCompatActivity() {
         return "{\"ok\":false,\"error\":\"" + e.message.toString().replace("\"", "'") + "\"}"
     }
 
+    /**
+     * 远程点歌端使用的歌曲唯一标识：跨库同编号（如官方库与多聚库都有 10001）时
+     * 附带来源库哈希，避免搜索结果互相覆盖、点歌串到另一库同名编号的歌曲。
+     * 无来源库的本地文件仍沿用原 stableId（路径），保持兼容。
+     */
+    private fun remoteSongId(song: Song): String {
+        val base = stableId(song)
+        val cat = song.catalogPath
+        if (cat.isNullOrEmpty()) return base
+        return base + "#" + Integer.toHexString(cat.hashCode())
+    }
+
+    /** 按远程标识还原歌曲对象：先查搜索缓存，再按「编号#来源库哈希」回曲库定位。 */
+    private fun findRemoteSong(id: String): Song? {
+        remoteSongCache[id]?.let { return it }
+        val sep = id.lastIndexOf('#')
+        if (sep > 0) {
+            val base = id.substring(0, sep)
+            val hash = id.substring(sep + 1)
+            CatalogRegistry.songByCatalogHash(base, hash)?.let { return it }
+        }
+        return library.allSongs().firstOrNull { remoteSongId(it) == id }
+    }
+
     @Throws(Exception::class)
     private fun songJson(song: Song): JSONObject {
         val item = JSONObject()
-        item.put("id", stableId(song))
+        item.put("id", remoteSongId(song))
         item.put("title", song.title)
         item.put("singer", song.singer)
         item.put("category", song.category)

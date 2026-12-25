@@ -8,6 +8,23 @@ const uiState = {
   catalog: null, catalogWasReady: true, catalogPath: "", enabledCount: 0
 };
 
+/** 曲库切换或下载完成后清掉旧结果，避免同关键词搜索命中旧缓存、热歌榜停留在旧曲库。 */
+function invalidateSongResults() {
+  uiState.searchKey = "";
+  uiState.page = 1;
+  const results = $("#results");
+  if (results && results.childElementCount) {
+    results.innerHTML = "";
+    $("#searchResultBlock")?.classList.add("hidden");
+    $("#more")?.classList.add("hidden");
+  }
+  const hotList = $("#hotList");
+  if (hotList) {
+    hotList.innerHTML = "";
+    if ($("#search")?.classList.contains("active")) loadHot(1);
+  }
+}
+
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
@@ -157,16 +174,16 @@ function renderCatalog(catalog) {
   setText("#catalogSelected", catalog.enabledCount
     ? `${catalog.enabledCount} 个已启用 · ${catalog.selectedName || ""}`
     : "未启用曲库");
-  if ((catalog.selectedPath || "") !== uiState.catalogPath ||
-      (catalog.enabledCount || 0) !== uiState.enabledCount) {
+  const catalogChanged = (catalog.selectedPath || "") !== uiState.catalogPath ||
+    (catalog.enabledCount || 0) !== uiState.enabledCount;
+  if (catalogChanged) {
     uiState.catalogPath = catalog.selectedPath || "";
     uiState.enabledCount = catalog.enabledCount || 0;
     if ($("#catalog")?.classList.contains("active")) loadCatalogFiles();
   }
+  if (catalogChanged || (ready && !wasReady)) invalidateSongResults();
   if (ready && !wasReady) {
     toast("曲库已就绪，开始点歌吧");
-    const hotList = $("#hotList");
-    if (hotList) hotList.innerHTML = "";
     loadHot(1);
   }
 }
@@ -389,6 +406,7 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.page) openPage(button.dataset.page);
   else if (button.dataset.catalogAction) {
     const action = button.dataset.catalogAction;
+    if (action !== "cancel") button.disabled = true;
     try {
       const path = action === "rescan" ? "/api/v1/catalog/rescan"
         : (action === "cancel" ? "/api/v1/catalog/cancel" : "/api/v1/catalog/download");
@@ -400,14 +418,14 @@ document.addEventListener("click", async (event) => {
         : (data.message || "曲库操作进行中"));
       if (action === "rescan") setTimeout(loadCatalogFiles, 1500);
       refresh();
-    } catch (error) { toast(error.message); }
+    } catch (error) { button.disabled = false; toast(error.message); }
   }
   else if (button.dataset.catalogPath) {
     try {
       const selected = decodeURIComponent(button.dataset.catalogPath);
       const enable = button.dataset.enabled !== "true";
       const data = await api("/api/v1/catalog/select", { method: "POST", body: JSON.stringify({ path: selected, enabled: enable }) });
-      toast(data.started ? (enable ? "已启用并保存曲库" : "已停用曲库") : "切换失败");
+      toast(data.started ? (enable ? "已启用并保存曲库" : "已停用曲库") : (data.message || "切换失败"));
       setTimeout(loadCatalogFiles, 1200);
       refresh();
     } catch (error) { toast(error.message); }

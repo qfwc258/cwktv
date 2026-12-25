@@ -32,6 +32,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -140,7 +141,23 @@ import kotlin.plus
 import kotlin.toString
 
 class MainActivity : AppCompatActivity() {
-    private val main = Handler(Looper.getMainLooper())
+    /**
+     * 主线程消息兜底：手机端通过 HTTP 并发点歌时，多个请求会同时向主线程投递
+     * 入队/播放/渲染任务，偶发的空指针或并发态异常若直接逃逸出 dispatchMessage，
+     * 会杀死主线程 Looper 并导致电视端闪退。这里统一捕获并记录堆栈，
+     * 保证单点 UI 异常不影响后续遥控与播放。
+     */
+    private val main = object : Handler(Looper.getMainLooper()) {
+        override fun dispatchMessage(msg: Message) {
+            try {
+                super.dispatchMessage(msg)
+            } catch (error: Throwable) {
+                // 虚拟机级致命错误仍交还系统，避免进程进入不可恢复的僵尸状态。
+                if (error is VirtualMachineError || error is ThreadDeath) throw error
+                KtvCrashGuard.reportMain("dispatch", error)
+            }
+        }
+    }
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private var phoneSearchRunnable = Runnable {}
     private val io: ExecutorService = Executors.newFixedThreadPool(
@@ -194,9 +211,46 @@ class MainActivity : AppCompatActivity() {
      * 同一「类型+关键词+页码」重复请求直接复用上次的 JSON，翻页（「更多」）与重复搜索不再查库。
      * TTL 60s + 曲库刷新时清空，保证隐藏/删除歌曲后结果及时跟上。
      */
-    private val remoteSearchCache = object : LinkedHashMap<String, Pair<String, Long>>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean =
-            size > 24
+    private val remoteSearchCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Pair<String, Long>>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?): Boolean =
+                size > 24
+        }
+    )
+
+    /**
+     * 线程安全地写入远程点歌歌曲缓存并裁剪容量。
+     * 手机上同时发起搜索、热门、分类等多个请求时，若各自在 synchronizedMap 外
+     * 做「size 判断 + keys.first() 删除」，会因竞态触发 ConcurrentModificationException
+     * 或 NoSuchElementException，进而污染缓存状态。
+     */
+    private fun rememberRemoteSong(song: Song) {
+        synchronized(remoteSongCache) {
+            remoteSongCache[remoteSongId(song)] = song
+            while (remoteSongCache.size > 200) {
+                val eldest = remoteSongCache.keys.firstOrNull() ?: break
+                remoteSongCache.remove(eldest)
+            }
+        }
+    }
+
+    /**
+     * 在主线程执行远程接口需要的状态/队列读取，返回不可变快照。
+     * orderQueue 等集合由主线程修改，HTTP 线程直接遍历会引发并发修改异常；
+     * 统一在主线程串行取快照后，HTTP 线程只做 JSON 序列化。
+     */
+    private fun <T> remoteMainSnapshot(timeoutMs: Long = 1200L, block: () -> T): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val holder = java.util.concurrent.atomic.AtomicReference<T?>(null)
+        main.post {
+            try {
+                holder.set(block())
+            } finally {
+                latch.countDown()
+            }
+        }
+        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) holder.get() else null
     }
     private var mobileQrOverlay: View? = null
     private var fullScreenQrOverlay: View? = null
@@ -4890,7 +4944,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 复刻原版「时光KTV」的 whoami 心跳,维持设备在歌曲源后台的"合法/活跃"状态。 */
     private fun sendDeviceHeartbeat(boot: Boolean) {
-        Thread({
+        KtvCrashGuard.newThread("ktv-heartbeat") {
             try {
                 val now = System.currentTimeMillis()
                 val sb = StringBuilder("http://hbeat.ktvsky.com/whoami?_src=600007&_src_at=600001")
@@ -4928,7 +4982,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (ignored: Exception) {
             }
-        }, "ktv-heartbeat").start()
+        }.start()
     }
 
     /** 当前设备 MAC(12 位小写十六进制): 本机当前在用网卡, 读不到时回退历史抓包值。 */
@@ -5002,7 +5056,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 远程日志: App 启动时上报设备信息(异步, 尽力而为)。 */
     private fun reportDeviceBootInfo() {
-        Thread({
+        KtvCrashGuard.newThread("ktv-boot-log") {
             try {
                 val sb = StringBuilder()
                 sb.append("BOOT")
@@ -5025,7 +5079,7 @@ class MainActivity : AppCompatActivity() {
                 runCatching { MiliLog.notice("STORAGE ${AppPaths.storageFacts(this@MainActivity)}") }
             } catch (ignored: Exception) {
             }
-        }, "ktv-boot-log").start()
+        }.start()
     }
 
     /** 应用安装时间(yyyy-MM-dd HH:mm:ss); 取不到返回 unknown。 */
@@ -5098,12 +5152,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun remoteStateJson(): JSONObject {
-        val now = currentSong ?: orderQueue?.firstOrNull()
-        val next = orderQueue?.firstOrNull { now == null || stableId(it) != stableId(now) }
+        // 手机端每秒轮询 state，同时点歌会在主线程增删 orderQueue；
+        // 必须串行取不可变快照后再序列化，避免 ArrayList 并发修改引发崩溃或脏数据。
+        val state = remoteMainSnapshot {
+            val queue = orderQueue.orEmpty().toList()
+            val now = currentSong ?: queue.firstOrNull()
+            val next = queue.firstOrNull { now == null || stableId(it) != stableId(now) }
+            Triple(
+                now?.let { runCatching { songJson(it) }.getOrNull() },
+                next?.let { runCatching { songJson(it) }.getOrNull() },
+                queue.size,
+            )
+        } ?: Triple(null, null, 0)
         return JSONObject().apply {
-            put("current", now?.let { songJson(it) } ?: JSONObject.NULL)
-            put("next", next?.let { songJson(it) } ?: JSONObject.NULL)
-            put("queueSize", orderQueue?.size ?: 0)
+            put("current", state.first ?: JSONObject.NULL)
+            put("next", state.second ?: JSONObject.NULL)
+            put("queueSize", state.third)
             put("playing", player?.isPlaying == true)
             put("vocalMode", if (originalVocal) "original" else "accompany")
             put("musicVolume", musicVolume)
@@ -5362,10 +5426,9 @@ class MainActivity : AppCompatActivity() {
         val pageSongs = songs.take(pageSize)
         val array = JSONArray()
         pageSongs.forEach { song ->
-            remoteSongCache[remoteSongId(song)] = song
+            rememberRemoteSong(song)
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         val payload = JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("type", type).put("hasMore", hasMore)
         remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
@@ -5387,10 +5450,9 @@ class MainActivity : AppCompatActivity() {
         val hasMore = songs.size > pageSize
         val array = JSONArray()
         songs.take(pageSize).forEach { song ->
-            remoteSongCache[remoteSongId(song)] = song
+            rememberRemoteSong(song)
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasPrevious", page > 1).put("hasMore", hasMore)
     }
@@ -5447,26 +5509,31 @@ class MainActivity : AppCompatActivity() {
         val hasMore = songs.size > pageSize
         val array = JSONArray()
         songs.take(pageSize).forEach { song ->
-            remoteSongCache[remoteSongId(song)] = song
+            rememberRemoteSong(song)
             array.put(songJson(song))
         }
-        while (remoteSongCache.size > 200) remoteSongCache.remove(remoteSongCache.keys.first())
         return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasMore", hasMore).put("playlistId", playlistId)
     }
 
     private fun remoteQueueJson(): JSONObject {
-        val array = JSONArray()
-        orderQueue?.toList()?.forEach { array.put(songJson(it)) }
+        val array = remoteMainSnapshot {
+            JSONArray().apply {
+                orderQueue.orEmpty().toList().forEach { song ->
+                    put(runCatching { songJson(song) }.getOrNull() ?: JSONObject())
+                }
+            }
+        } ?: JSONArray()
         return JSONObject().put("queue", array)
     }
 
     private fun remoteOrder(json: JSONObject): LocalRemoteServer.ApiResponse {
         val id = json.optString("songId").trim()
         if (id.isEmpty()) return remoteError(400, "MISSING_SONG_ID", "缺少歌曲 ID")
-        val song = findRemoteSong(id)
+        val song = runCatching { findRemoteSong(id) }.getOrNull()
             ?: return remoteError(404, "SONG_NOT_FOUND", "歌曲不存在或搜索结果已过期")
-        if (orderQueue?.any { remoteSongId(it) == id } == true) {
+        val duplicate = remoteMainSnapshot { orderQueue?.any { remoteSongId(it) == id } == true }
+        if (duplicate == true) {
             return remoteError(409, "ALREADY_QUEUED", "歌曲已在已点列表中")
         }
         main.post {
@@ -5478,13 +5545,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
-        val song = orderQueue?.firstOrNull { remoteSongId(it) == id }
-            ?: return remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
-        val now = currentSong
-        if (now != null && remoteSongId(now) == remoteSongId(song)) {
-            return remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
-        }
+        val check = remoteMainSnapshot {
+            val found = orderQueue?.firstOrNull { remoteSongId(it) == id }
+            when {
+                found == null -> "NOT_FOUND"
+                currentSong != null && remoteSongId(currentSong) == remoteSongId(found) -> "CURRENT"
+                else -> "OK"
+            }
+        } ?: return remoteError(503, "SERVER_BUSY", "电视端繁忙，请稍后重试")
+        if (check == "NOT_FOUND") return remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
+        if (check == "CURRENT") return remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
         main.post {
+            val song = orderQueue?.firstOrNull { remoteSongId(it) == id } ?: return@post
             if (method == "PATCH") moveQueuedSongToNext(song) else deleteQueuedSong(song)
             remoteStateVersion++
         }
@@ -5565,9 +5637,11 @@ class MainActivity : AppCompatActivity() {
         if (sep > 0) {
             val base = id.substring(0, sep)
             val hash = id.substring(sep + 1)
-            CatalogRegistry.songByCatalogHash(base, hash)?.let { return it }
+            runCatching { CatalogRegistry.songByCatalogHash(base, hash) }.getOrNull()?.let { return it }
         }
-        return library.allSongs().firstOrNull { remoteSongId(it) == id }
+        return runCatching {
+            library.allSongs().firstOrNull { remoteSongId(it) == id }
+        }.getOrNull()
     }
 
     @Throws(Exception::class)
@@ -5579,7 +5653,7 @@ class MainActivity : AppCompatActivity() {
         item.put("category", song.category)
         item.put("language", song.language)
         item.put("remote", song.remote)
-        item.put("favorite", store.isFavorite(song))
+        item.put("favorite", runCatching { store.isFavorite(song) }.getOrDefault(false))
         item.put("playCount", song.playCount)
         item.put("hasOriginal", hasUrl(song.originalUrl) || hasUrl(song.originalPath))
         item.put("hasAccompany", hasUrl(song.accompanyUrl) || hasUrl(song.accompanyPath))
@@ -6789,63 +6863,69 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupPlayerListeners(song: Song?, startPositionMs: Int = 0, generation: Long = playbackGeneration) {
         player!!.setOnPreparedListener(OnPreparedListener { mp: MediaPlayer? ->
-            if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnPreparedListener
-            Log.i(TAG, "onPrepared song=${song?.let(::stableId)} generation=$generation play=$playWhenPrepared")
-            playbackPreparing = false
-            currentMediaPlayer = mp
-            applyPlaybackMode()
-            if (startPositionMs > 0) player!!.seekTo(startPositionMs)
-            prepareExternalVocal(song, startPositionMs)
-            if (playWhenPrepared) {
-                player!!.start()
-                startVocalIfReady()
-            }
-            updateBottomBar(song, playWhenPrepared)
-            if (startPositionMs <= 0) showSongIntro(song)
-            persistRuntimeState()
+            runCatching {
+                if (generation != playbackGeneration || currentSong?.equals(song) != true) return@runCatching
+                Log.i(TAG, "onPrepared song=${song?.let(::stableId)} generation=$generation play=$playWhenPrepared")
+                playbackPreparing = false
+                currentMediaPlayer = mp
+                applyPlaybackMode()
+                if (startPositionMs > 0) player!!.seekTo(startPositionMs)
+                prepareExternalVocal(song, startPositionMs)
+                if (playWhenPrepared) {
+                    player!!.start()
+                    startVocalIfReady()
+                }
+                updateBottomBar(song, playWhenPrepared)
+                if (startPositionMs <= 0) showSongIntro(song)
+                persistRuntimeState()
+            }.onFailure { KtvCrashGuard.reportMain("onPrepared", it, this@MainActivity) }
         })
         player!!.setOnCompletionListener(OnCompletionListener { mp: MediaPlayer? ->
-            if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnCompletionListener
-            if (System.currentTimeMillis() < suppressCompletionUntil) return@OnCompletionListener
-            // 模拟器/部分设备会连续触发多次 onCompletion, 加 800ms 去抖, 防止跳歌或同一首被重复处理。
-            val nowMs = System.currentTimeMillis()
-            if (nowMs - lastAutoAdvanceAtMs < 800L) return@OnCompletionListener
-            lastAutoAdvanceAtMs = nowMs
-            // 带着 generation 投递：若用户在回调执行前已手动切歌，playbackGeneration 已变，
-            // 这次自动续播必须作废，否则会紧接着把新歌也切掉，表现为「切一次跳两首」。
-            val completionGeneration = generation
-            main.post(Runnable {
-                if (completionGeneration != playbackGeneration || currentSong?.equals(song) != true) {
-                    return@Runnable
-                }
-                playNext(true)
-            })
+            runCatching {
+                if (generation != playbackGeneration || currentSong?.equals(song) != true) return@runCatching
+                if (System.currentTimeMillis() < suppressCompletionUntil) return@runCatching
+                // 模拟器/部分设备会连续触发多次 onCompletion, 加 800ms 去抖, 防止跳歌或同一首被重复处理。
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastAutoAdvanceAtMs < 800L) return@runCatching
+                lastAutoAdvanceAtMs = nowMs
+                // 带着 generation 投递：若用户在回调执行前已手动切歌，playbackGeneration 已变，
+                // 这次自动续播必须作废，否则会紧接着把新歌也切掉，表现为「切一次跳两首」。
+                val completionGeneration = generation
+                main.post(Runnable {
+                    if (completionGeneration != playbackGeneration || currentSong?.equals(song) != true) {
+                        return@Runnable
+                    }
+                    playNext(true)
+                })
+            }.onFailure { KtvCrashGuard.reportMain("onCompletion", it, this@MainActivity) }
         })
         player!!.setOnErrorListener(MediaPlayer.OnErrorListener { mp: MediaPlayer?, what: Int, extra: Int ->
-            if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnErrorListener true
-            playbackPreparing = false
-            Log.e(TAG, "MediaPlayer error what=" + what + " extra=" + extra)
-            // 远程日志: 播放网络/解码错误实时上报。
-            MiliLog.error(
-                "PLAY-ERR id=${song?.let(::extractTid)} title=${song?.title} what=$what extra=$extra" +
-                    (if (hasPlayableLocalFile(song)) " local" else " stream"),
-            )
-            val errorGeneration = generation
-            if (songRetryCount < 2 && song != null && hasPlayableLocalFile(song)) {
-                songRetryCount++
-                val retry = songRetryCount
-                main.postDelayed(Runnable {
-                    if (errorGeneration != playbackGeneration || currentSong?.equals(song) != true) return@Runnable
-                    toast("播放重试 " + retry + "/2")
-                    playLocalFile(song)
-                }, 700L * retry)
-            } else {
-                songRetryCount = 0
-                main.post(Runnable {
-                    if (errorGeneration != playbackGeneration) return@Runnable
-                    this.playNext()
-                })
-            }
+            runCatching {
+                if (generation != playbackGeneration || currentSong?.equals(song) != true) return@runCatching
+                playbackPreparing = false
+                Log.e(TAG, "MediaPlayer error what=" + what + " extra=" + extra)
+                // 远程日志: 播放网络/解码错误实时上报。
+                MiliLog.error(
+                    "PLAY-ERR id=${song?.let(::extractTid)} title=${song?.title} what=$what extra=$extra" +
+                        (if (hasPlayableLocalFile(song)) " local" else " stream"),
+                )
+                val errorGeneration = generation
+                if (songRetryCount < 2 && song != null && hasPlayableLocalFile(song)) {
+                    songRetryCount++
+                    val retry = songRetryCount
+                    main.postDelayed(Runnable {
+                        if (errorGeneration != playbackGeneration || currentSong?.equals(song) != true) return@Runnable
+                        toast("播放重试 " + retry + "/2")
+                        playLocalFile(song)
+                    }, 700L * retry)
+                } else {
+                    songRetryCount = 0
+                    main.post(Runnable {
+                        if (errorGeneration != playbackGeneration) return@Runnable
+                        this.playNext()
+                    })
+                }
+            }.onFailure { KtvCrashGuard.reportMain("onError", it, this@MainActivity) }
             true
         })
     }
@@ -10671,7 +10751,7 @@ class MainActivity : AppCompatActivity() {
     private fun primeRandomCandidates() {
         if (randomCandidatesPriming || randomCandidatesPrimed) return
         randomCandidatesPriming = true
-        Thread({
+        KtvCrashGuard.newThread("ktv-random-prime") {
             val startedAt = System.currentTimeMillis()
             runCatching {
                 // 1) 已下载曲库：只读我们自己的目录 + 曲库 DB，安全。
@@ -10699,7 +10779,7 @@ class MainActivity : AppCompatActivity() {
                 "RANDOM-CACHE 预热完成 size=${randomCandidates.size} " +
                     "用时=${System.currentTimeMillis() - startedAt}ms",
             )
-        }, "ktv-random-prime").apply { isDaemon = true }.start()
+        }.start()
     }
 
     /**
@@ -10711,10 +10791,13 @@ class MainActivity : AppCompatActivity() {
     private fun <T> scanWithTimeout(timeoutMs: Long, block: () -> T): T? {
         val holder = java.util.concurrent.atomic.AtomicReference<T>()
         val done = java.util.concurrent.CountDownLatch(1)
-        Thread({
-            runCatching { holder.set(block()) }
-            done.countDown()
-        }, "ktv-scan").apply { isDaemon = true }.start()
+        KtvCrashGuard.newThread("ktv-scan") {
+            try {
+                runCatching { holder.set(block()) }
+            } finally {
+                done.countDown()
+            }
+        }.start()
         val finished = runCatching {
             done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         }.getOrDefault(false)

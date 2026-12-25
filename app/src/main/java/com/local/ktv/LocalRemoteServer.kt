@@ -9,7 +9,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Small, dependency-free HTTP server for the mobile song-request web app.
@@ -39,8 +42,17 @@ class LocalRemoteServer(private val context: Context) {
 
     private var pool = newLowPriorityPool()
 
-    private fun newLowPriorityPool() = Executors.newCachedThreadPool(
+    /**
+     * 有界低优先级线程池：电视盒子内存/CPU 有限，手机端每秒轮询 state 且点歌瞬间
+     * 会并发多个搜索/队列请求，无界 cachedThreadPool 会瞬间拉起大量线程并发查 1GB 曲库，
+     * 轻则卡死重则被系统 LMK 杀进程。这里限制最大 4 线程 + 16 个排队连接，
+     * 超出时直接回 503 让手机端稍后重试，保护前台播放不被挤垮。
+     */
+    private fun newLowPriorityPool() = ThreadPoolExecutor(
+        2, 4, 30L, TimeUnit.SECONDS,
+        ArrayBlockingQueue(16),
         KtvCrashGuard.factory("ktv-remote-http", Thread.NORM_PRIORITY - 2),
+        ThreadPoolExecutor.AbortPolicy(),
     )
     @Volatile private var running = false
     @Volatile private var boundAddress: String? = null
@@ -81,7 +93,13 @@ class LocalRemoteServer(private val context: Context) {
             try {
                 while (running) {
                     val socket = server?.accept() ?: break
-                    pool.execute { handle(socket) }
+                    try {
+                        pool.execute { handle(socket) }
+                    } catch (_: RejectedExecutionException) {
+                        runCatching {
+                            socket.use { write(it, ApiResponse(503, error("SERVER_BUSY", "电视端繁忙，请稍后重试"))) }
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 if (running) lastError = e.message ?: "本地服务异常"

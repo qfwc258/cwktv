@@ -57,8 +57,9 @@ class KtvStore {
     @JvmField val sangHistory = mutableListOf<Song>()
     @JvmField val scoreHistory = mutableListOf<String>()
     @JvmField val broadcastHistory = mutableListOf<String>()
-    @JvmField val favoriteIds = LinkedHashSet<String>()
-    @JvmField val hiddenSongIds = LinkedHashSet<String>()
+    /** 手机端远程搜索/点歌在 HTTP 线程读取收藏与隐藏集合，统一用同步集合避免并发修改崩溃。 */
+    @JvmField val favoriteIds: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    @JvmField val hiddenSongIds: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     @JvmField val playlists = mutableListOf<String>()
     @JvmField val playlistSongs = LinkedHashMap<String, MutableSet<String>>()
 
@@ -182,8 +183,8 @@ class KtvStore {
                 put("sangHistory", writeSongs(sangHistory))
                 put("scoreHistory", JSONArray(scoreHistory.take(100)))
                 put("broadcastHistory", JSONArray(broadcastHistory.take(100)))
-                put("favoriteIds", JSONArray(favoriteIds.toList()))
-                put("hiddenSongIds", JSONArray(hiddenSongIds.toList()))
+                put("favoriteIds", JSONArray(synchronized(favoriteIds) { favoriteIds.toList() }))
+                put("hiddenSongIds", JSONArray(synchronized(hiddenSongIds) { hiddenSongIds.toList() }))
                 put("playlists", JSONArray(playlists))
                 put("playlistSongs", JSONObject().apply {
                     playlistSongs.forEach { (name, ids) -> put(name, JSONArray(ids.toList())) }

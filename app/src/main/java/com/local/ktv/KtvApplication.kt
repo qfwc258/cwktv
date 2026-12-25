@@ -93,6 +93,7 @@ class KtvApplication : Application() {
  */
 object KtvCrashGuard {
     private const val TAG = "KtvCrashGuard"
+    private val recordLock = Any()
 
     fun install(context: Context) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -109,15 +110,37 @@ object KtvCrashGuard {
         }
     }
 
+    /**
+     * 主线程消息兜底上报：由自定义 Handler.dispatchMessage 捕获后调用，
+     * 仅落盘堆栈并上报，不重抛、不终止主线程 Looper，从而避免手机端并发点歌
+     * 触发的偶发 UI 异常直接导致电视端闪退。
+     */
+    fun reportMain(origin: String, error: Throwable, context: Context? = null) {
+        record("main:$origin", error, context)
+    }
+
     /** 统一线程池工厂：低优先级、守护线程、异常隔离不杀进程。 */
     fun factory(name: String, priority: Int = Thread.NORM_PRIORITY - 1): ThreadFactory =
         ThreadFactory { runnable ->
-            Thread(runnable, name).apply {
-                isDaemon = true
-                this.priority = priority
-                setUncaughtExceptionHandler { thread, error -> record(thread.name, error) }
-            }
+            newThread(name, priority) { runnable.run() }
         }
+
+    /** 创建带异常隔离的后台线程，替代裸 Thread({ ... })，避免单点异常杀死进程。 */
+    fun newThread(
+        name: String,
+        priority: Int = Thread.NORM_PRIORITY - 1,
+        block: () -> Unit,
+    ): Thread = Thread({
+        try {
+            block()
+        } catch (error: Throwable) {
+            record(name, error)
+        }
+    }, name).apply {
+        isDaemon = true
+        this.priority = priority
+        setUncaughtExceptionHandler { thread, error -> record(thread.name, error) }
+    }
 
     private fun record(threadName: String, error: Throwable, context: Context? = null) {
         val text = buildString {
@@ -128,9 +151,17 @@ object KtvCrashGuard {
         }
         Log.e(TAG, "UNCAUGHT on $threadName: ${error.message}", error)
         runCatching {
-            val dir = File((context ?: KtvApplication.getInstance()).cacheDir, "crash")
+            val app = context ?: runCatching { KtvApplication.getInstance() }.getOrNull()
+            val dir = File(app?.cacheDir ?: return@runCatching, "crash")
             dir.mkdirs()
-            File(dir, "last_crash.txt").writeText(text.take(64 * 1024))
+            // 多线程可能同时崩溃，串行化写盘避免互相覆盖或半截文件。
+            synchronized(recordLock) {
+                File(dir, "last_crash.txt").writeText(text.take(64 * 1024))
+                val history = File(dir, "crash_history.txt")
+                val previous = if (history.isFile) history.readText() else ""
+                val entry = text.lines().take(14).joinToString("\n") + "\n---\n"
+                history.writeText((entry + previous).take(16 * 1024))
+            }
         }
         runCatching { MiliLog.warn("CRASH $threadName: ${error.javaClass.simpleName}: ${error.message}") }
     }

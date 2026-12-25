@@ -27,6 +27,8 @@ object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/qfwc258/cwktv/releases/latest"
+    /** GitHub Releases 下载镜像前缀，缓解国内直连 github.com 慢/超时导致更新失败。 */
+    private const val GH_PROXY_PREFIX = "https://gh-proxy.com/"
     private const val PREF_NAME = "app_update"
     private const val KEY_LAST_AUTO_CHECK = "last_auto_check_ms"
     private const val KEY_PENDING_APK = "pending_apk"
@@ -42,6 +44,8 @@ object AppUpdateManager {
         val apkUrl: String,
         val apkName: String,
         val sizeBytes: Long = 0L,
+        /** 镜像不可用时的原始直连地址。 */
+        val fallbackUrl: String = apkUrl,
     )
 
     /** 启动自动检查限频判断；手动「检查更新」不受此限制。 */
@@ -94,10 +98,18 @@ object AppUpdateManager {
         }
     }
 
+    /** 给 GitHub 发布资源地址加镜像前缀；已是其他域名则原样返回。 */
+    private fun mirrorUrl(url: String): String =
+        if (url.startsWith("https://github.com/", ignoreCase = true)) GH_PROXY_PREFIX + url else url
+
     fun check(currentVersion: String, result: (Result<Release?>) -> Unit) {
-        Thread({
+        KtvCrashGuard.newThread("github-update-check") {
             result(runCatching {
-                val root = JSONObject(getText(LATEST_RELEASE_API))
+                // 优先直连官方 API，失败后尝试镜像 API；下载链接统一走 gh-proxy 镜像。
+                val payload = runCatching { getText(LATEST_RELEASE_API) }
+                    .recoverCatching { getText(GH_PROXY_PREFIX + LATEST_RELEASE_API) }
+                    .getOrThrow()
+                val root = JSONObject(payload)
                 val version = root.optString("tag_name").trim().removePrefix("v")
                 val assets = root.optJSONArray("assets")
                 val picked = selectApk(assets)
@@ -110,13 +122,14 @@ object AppUpdateManager {
                         version = version,
                         title = root.optString("name").ifBlank { "麦动 KTV $version" },
                         notes = root.optString("body"),
-                        apkUrl = picked.second,
+                        apkUrl = mirrorUrl(picked.second),
                         apkName = picked.first,
                         sizeBytes = picked.third,
+                        fallbackUrl = picked.second,
                     )
                 }
             })
-        }, "github-update-check").start()
+        }.start()
     }
 
     /**
@@ -154,20 +167,26 @@ object AppUpdateManager {
         progress: (Int) -> Unit,
         result: (Result<File>) -> Unit,
     ) {
-        Thread({
+        KtvCrashGuard.newThread("github-update-download") {
             result(runCatching {
                 val directory = File(activity.externalCacheDir ?: activity.cacheDir, "updates").apply { mkdirs() }
                 val target = File(directory, "cwktv-v${release.version}.apk")
                 val partial = File(directory, "${target.name}.download")
+                // 镜像优先，全部失败时回退 GitHub 直连；镜像与直连内容一致，可共用断点文件。
+                val urls = LinkedHashSet<String>().apply {
+                    add(release.apkUrl)
+                    if (release.fallbackUrl.isNotBlank()) add(release.fallbackUrl)
+                }.toList()
                 var lastError: Throwable? = null
                 for (attempt in 1..DOWNLOAD_RETRIES) {
+                    val url = urls[(attempt - 1) % urls.size]
                     try {
-                        downloadOnce(release, partial, progress)
+                        downloadOnce(url, release.sizeBytes, partial, progress)
                         lastError = null
                         break
                     } catch (error: Throwable) {
                         lastError = error
-                        Log.w(TAG, "下载第 $attempt 次失败", error)
+                        Log.w(TAG, "下载第 $attempt 次失败（$url）", error)
                         if (attempt < DOWNLOAD_RETRIES) {
                             // 断点文件保留，短暂等待后重试
                             Thread.sleep(600L * attempt)
@@ -197,23 +216,24 @@ object AppUpdateManager {
                 require(partial.renameTo(target)) { "无法保存安装包" }
                 target
             })
-        }, "github-update-download").start()
+        }.start()
     }
 
     /** 单次下载：支持 HTTP Range 断点续传，失败保留 .download 文件供下次续传。 */
     private fun downloadOnce(
-        release: Release,
+        url: String,
+        expectedSize: Long,
         partial: File,
         progress: (Int) -> Unit,
     ) {
         val existing = if (partial.isFile) partial.length() else 0L
-        val connection = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", "MaidongKTV/${BuildConfig.VERSION_NAME}")
             // 仅当服务端明确支持范围请求且断点 < 预期大小时才续传
-            if (existing > 0L && (release.sizeBytes <= 0L || existing < release.sizeBytes)) {
+            if (existing > 0L && (expectedSize <= 0L || existing < expectedSize)) {
                 setRequestProperty("Range", "bytes=$existing-")
             }
         }

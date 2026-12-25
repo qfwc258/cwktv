@@ -22,7 +22,12 @@ import java.util.concurrent.Executors
  */
 object SingerAvatarLoader {
     private const val MAX_DOWNLOAD_BYTES = 8L * 1024L * 1024L
-    private val executor = Executors.newFixedThreadPool(4)
+    private val executor = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "ktv-avatar-io").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 2
+        }
+    }
     private val main = Handler(Looper.getMainLooper())
     private val memory = object : LruCache<String, Bitmap>(32 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024

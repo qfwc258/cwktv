@@ -150,7 +150,13 @@ class MainActivity : AppCompatActivity() {
             priority = Thread.NORM_PRIORITY - 1
         }
     }
-    private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
+    private val stateIo: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ktv-state-io").apply {
+            isDaemon = true
+            // 状态落盘是纯后台事务，让位给主线程(遥控响应)与播放器解码线程。
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
 
     /**
      * 「切歌 → 公放」专用单线程执行器。
@@ -440,10 +446,14 @@ class MainActivity : AppCompatActivity() {
         R.drawable.home_banner_1,
         R.drawable.home_banner_2,
     )
+    /** 预解码的 3 张首页海报，避免每 5s 切换时解码大图造成掉帧/GC 停顿。 */
+    private val homeBannerDrawables: List<android.graphics.drawable.Drawable?> by lazy {
+        homeBanners.map { res -> runCatching { ContextCompat.getDrawable(this, res) }.getOrNull() }
+    }
     private val homeBannerRunnable = object : Runnable {
         override fun run() {
             homeBannerIndex = (homeBannerIndex + 1) % homeBanners.size
-            homePosterView?.setBackgroundResource(homeBanners[homeBannerIndex])
+            homeBannerDrawables[homeBannerIndex]?.let { homePosterView?.background = it }
             textPosterPage?.text = "${homeBannerIndex + 1}/${homeBanners.size}"
             main.postDelayed(this, 5000L)
         }
@@ -3187,14 +3197,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var lastFullScreenTimeText = ""
+    private var lastFullScreenProgress = -1
+
     private fun updateFullScreenProgress() {
         if (!isFullScreen || player == null || fullScreenSeekBar == null) return
         runCatching {
             val duration = max(0, player!!.duration)
             val position = max(0, player!!.currentPosition)
-            if (duration > 0) fullScreenSeekBar!!.max = duration
-            if (!fullScreenSeeking) fullScreenSeekBar!!.progress = min(position, max(1, duration))
-            fullScreenTime?.text = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            if (duration > 0 && fullScreenSeekBar!!.max != duration) fullScreenSeekBar!!.max = duration
+            val progress = min(position, max(1, duration))
+            if (!fullScreenSeeking && progress != lastFullScreenProgress) {
+                lastFullScreenProgress = progress
+                fullScreenSeekBar!!.progress = progress
+            }
+            val timeText = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            if (timeText != lastFullScreenTimeText) {
+                lastFullScreenTimeText = timeText
+                fullScreenTime?.text = timeText
+            }
         }
     }
 
@@ -6800,11 +6821,13 @@ class MainActivity : AppCompatActivity() {
         }
         val lastDbProgress = java.util.concurrent.atomic.AtomicInteger(-1)
         val lastDbProgressAt = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastUiProgress = java.util.concurrent.atomic.AtomicInteger(-1)
+        val lastUiProgressAt = java.util.concurrent.atomic.AtomicLong(0L)
         download(song, object : DownloadCallback {
             override fun onDownloadStart(song: Song) {
                 if (extraCallback != null) extraCallback.onDownloadStart(song)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "downloading", 0)
+                    stateIo.execute { stateDatabase.updateDownload(song, "downloading", 0) }
                 }
                 main.post(Runnable {
                     val task = downloads.firstOrNull { stableId(it.song) == stableId(song) }
@@ -6819,7 +6842,7 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadProgress(song: Song, progress: Int) {
                 if (extraCallback != null) extraCallback.onDownloadProgress(song, progress)
                 // 后台下载进度节流：状态库写盘是同步 SQLite 事务，高频写会与前台播放
-                // 争抢磁盘 I/O；同时避免把 main Looper 压满导致播放/切歌卡顿。
+                // 争抢磁盘 I/O；同时避免把 main Looper 压满导致播放/切歌/遥控卡顿。
                 val now = System.currentTimeMillis()
                 val prev = lastDbProgress.get()
                 if (progress == 100 || progress - prev >= 5 || now - lastDbProgressAt.get() >= 600) {
@@ -6831,6 +6854,18 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+                // 进度 UI 仅在可见或前台等待该曲时刷新，且按幅度/时间间隔节流，
+                // 避免后台下载期间无意义地重建歌曲卡片与焦点树。
+                val downloadsVisible = currentTabIndex == 6 && browseMode == "downloads"
+                val foregroundWaiting = currentSong?.equals(song) == true && playbackPreparing
+                if (!downloadsVisible && !foregroundWaiting) return
+                val uiPrev = lastUiProgress.get()
+                val uiDue = progress == 100 || progress - uiPrev >= 5 ||
+                    now - lastUiProgressAt.get() >= 700 ||
+                    (foregroundWaiting && progress - uiPrev >= 2)
+                if (!uiDue) return
+                lastUiProgress.set(progress)
+                lastUiProgressAt.set(now)
                 main.post(Runnable {
                     for (task in downloads) {
                         if (task.song === song || task.song.id != null && task.song.id == song.id) {
@@ -6852,14 +6887,14 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadComplete(song: Song, localPath: String) {
                 if (extraCallback != null) extraCallback.onDownloadComplete(song, localPath)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.removeDownload(song)
+                    stateIo.execute { stateDatabase.removeDownload(song) }
                 }
                 main.post(Runnable {
                     downloads.removeAll { stableId(it.song) == stableId(song) }
                     song.path = localPath
                     // 立刻进公放候选缓存：不必等下次预热扫描，新下载的歌马上能被随机到。
                     randomCandidates[stableId(song)] = song
-                    refreshSongAdapter()
+                    if (currentTabIndex == 6) refreshSongAdapter()
                     val shouldAddToQueue = pendingQueueSongIds.remove(stableId(song))
                     Log.i(
                         TAG,
@@ -6879,7 +6914,7 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadFailed(song: Song, error: String) {
                 if (extraCallback != null) extraCallback.onDownloadFailed(song, error)
                 if (::stateDatabase.isInitialized) runCatching {
-                    stateDatabase.updateDownload(song, "failed", 0, error = error)
+                    stateIo.execute { stateDatabase.updateDownload(song, "failed", 0, error = error) }
                 }
                 main.post(Runnable {
                     val wasPendingQueue = pendingQueueSongIds.remove(stableId(song))
@@ -7479,6 +7514,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadLyrics(song: Song?) {
         lyricLines.clear()
+        lastLyricIndex = -1
         if (song == null || !hasUrl(song.lyricPath)) {
             showLyricText("暂无歌词", "")
             return
@@ -7537,6 +7573,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var lastLyricIndex = -1
+
     private fun updateLyricView() {
         if (lyricCurrent == null || lyricNext == null || lyricLines.isEmpty() || player == null) return
         val pos = player!!.currentPosition
@@ -7545,18 +7583,24 @@ class MainActivity : AppCompatActivity() {
             if (lyricLines.get(i)!!.timeMs <= pos) current = i
             else break
         }
+        // 歌词行未切换时直接返回，避免 500ms 一次 setText 触发 TextView 重排与无障碍播报。
+        if (current == lastLyricIndex) return
+        lastLyricIndex = current
         val next = if (current + 1 < lyricLines.size) lyricLines.get(current + 1)!!.text else ""
         showLyricText(lyricLines.get(current)!!.text, next)
     }
 
     private fun clearLyrics() {
         lyricLines.clear()
+        lastLyricIndex = -1
         showLyricText("暂无歌词", "")
     }
 
     private fun showLyricText(current: String?, next: String?) {
-        if (lyricCurrent != null) lyricCurrent!!.setText(if (current == null) "" else current)
-        if (lyricNext != null) lyricNext!!.setText(if (next == null) "" else next)
+        val cur = current.orEmpty()
+        val nxt = next.orEmpty()
+        if (lyricCurrent != null && lyricCurrent!!.text?.toString() != cur) lyricCurrent!!.text = cur
+        if (lyricNext != null && lyricNext!!.text?.toString() != nxt) lyricNext!!.text = nxt
     }
 
     private fun moveSelectedQueueToTop() {
@@ -11718,6 +11762,24 @@ class MainActivity : AppCompatActivity() {
         persistRuntimeState()
     }
 
+    private data class QueueSyncSnapshot(
+        val queue: List<Song>,
+        val history: List<Song>,
+        val current: Song?,
+        val playbackState: String,
+    )
+    private val queueSyncLock = Any()
+    @Volatile private var pendingQueueSync: QueueSyncSnapshot? = null
+    @Volatile private var queueSyncRunning = false
+
+    /**
+     * 异步落盘播放队列/历史。
+     *
+     * 之前在主线程对 200+200 首歌各做一次 `Song.toJson()` + `Song.fromJson()` 深拷贝，
+     * 且 `play()`、`saveState()` 等遥控交互路径高频调用，单次可达数十毫秒，直接拖慢
+     * 遥控响应。改为：主线程仅做 O(n) 引用浅拷贝，序列化全部放到低优先级 stateIo；
+     * 同时合并排队中的多次请求，只保留最新快照，避免磁盘事务积压。
+     */
     private fun persistRuntimeState() {
         if (!::stateDatabase.isInitialized) return
         val playbackState = when {
@@ -11727,15 +11789,40 @@ class MainActivity : AppCompatActivity() {
             player?.isPlaying == true -> "playing"
             else -> "queued"
         }
-        val queueSnapshot = orderQueue.orEmpty().take(200).map { Song.fromJson(it.toJson()) }
-        val historySnapshot = sangHistory.take(200).map { Song.fromJson(it.toJson()) }
+        val queueSnapshot = orderQueue.orEmpty().take(200).toList()
+        val historySnapshot = sangHistory.take(200).toList()
         val currentId = currentSong?.let(::stableId)
         val currentSnapshot = currentId?.let { id ->
             queueSnapshot.firstOrNull { stableId(it) == id }
         }
+        val snapshot = QueueSyncSnapshot(queueSnapshot, historySnapshot, currentSnapshot, playbackState)
+        synchronized(queueSyncLock) {
+            pendingQueueSync = snapshot
+            if (queueSyncRunning) return
+            queueSyncRunning = true
+        }
         runCatching {
             stateIo.execute {
-                stateDatabase.syncQueue(queueSnapshot, historySnapshot, currentSnapshot, playbackState)
+                try {
+                    while (true) {
+                        val next = synchronized(queueSyncLock) {
+                            val s = pendingQueueSync
+                            pendingQueueSync = null
+                            if (s == null) queueSyncRunning = false
+                            s
+                        } ?: break
+                        runCatching {
+                            stateDatabase.syncQueue(next.queue, next.history, next.current, next.playbackState)
+                        }
+                    }
+                } finally {
+                    synchronized(queueSyncLock) { queueSyncRunning = false }
+                }
+            }
+        }.onFailure {
+            synchronized(queueSyncLock) {
+                pendingQueueSync = null
+                queueSyncRunning = false
             }
         }
     }

@@ -189,7 +189,8 @@ class KtvStore {
                     playlistSongs.forEach { (name, ids) -> put(name, JSONArray(ids.toList())) }
                 })
             }
-            root.toString(2)
+            // 紧凑序列化：省去缩进空白，降低主线程 JSON 构造耗时与磁盘写入量。
+            root.toString()
         }.getOrDefault("{}")
 
     fun writeSnapshot(snapshot: String) {

@@ -88,9 +88,24 @@ object KtvEqualizer {
 
     private class Entry(val effect: Equalizer) {
         var missingTicks = 0
+        var appliedVersion = -1
     }
 
     private val effects = LinkedHashMap<Int, Entry>()
+    /** 参数版本号：未变化时不重复向已挂载的 Equalizer 下发全频段增益。 */
+    @Volatile private var settingsVersion = 0
+
+    private fun bumpSettings() {
+        settingsVersion++
+    }
+
+    private fun applyAll() {
+        bumpSettings()
+        effects.values.forEach { entry ->
+            applyTo(entry.effect)
+            entry.appliedVersion = settingsVersion
+        }
+    }
 
     // ─── 设备能力 ───────────────────────────────────────
 
@@ -161,7 +176,11 @@ object KtvEqualizer {
 
     fun setEnabled(value: Boolean) {
         enabled = value
-        effects.values.forEach { entry -> runCatching { entry.effect.enabled = value } }
+        bumpSettings()
+        effects.values.forEach { entry ->
+            runCatching { entry.effect.enabled = value }
+            entry.appliedVersion = settingsVersion
+        }
         Log.i(TAG, "enabled=$value sessions=${effects.size}")
     }
 
@@ -169,13 +188,14 @@ object KtvEqualizer {
     fun setGlobalMix(value: Boolean) {
         if (globalMix == value) return
         globalMix = value
+        bumpSettings()
         releaseAll()
         Log.i(TAG, "globalMix=$value")
     }
 
     fun setLevels(newLevels: FloatArray) {
         levels = newLevels.copyOf()
-        effects.values.forEach { applyTo(it.effect) }
+        applyAll()
     }
 
     /** 恢复当前目标频段为全 0（不平坦化）。 */
@@ -193,7 +213,7 @@ object KtvEqualizer {
     /** 用户手动调整了某个频段：预设切换为「自定义」（不改变频段值）。 */
     fun markCustomPreset() {
         preset = CUSTOM_PRESET
-        effects.values.forEach { applyTo(it.effect) }
+        applyAll()
     }
 
     private fun capabilitiesIfKnown(): Capabilities =
@@ -227,6 +247,7 @@ object KtvEqualizer {
             levels = savedLevels.copyOf()
         }
         preset = presetName.ifBlank { "标准" }
+        bumpSettings()
     }
 
     /**
@@ -238,6 +259,7 @@ object KtvEqualizer {
     fun alignToDevice(caps: Capabilities) {
         cachedCaps = caps
         ensureLevelsFor(caps.bandCount)
+        bumpSettings()
         if (preset != CUSTOM_PRESET) {
             applyPreset(preset)
         }
@@ -283,7 +305,11 @@ object KtvEqualizer {
     private fun attach(session: Int) {
         val existing = effects[session]
         if (existing != null) {
-            applyTo(existing.effect)
+            // 参数未变化时不再每 500ms 下发全频段增益，避免音频子系统 IPC 抖动。
+            if (existing.appliedVersion != settingsVersion) {
+                applyTo(existing.effect)
+                existing.appliedVersion = settingsVersion
+            }
             return
         }
         if (effects.size >= MAX_SESSIONS) {
@@ -295,7 +321,7 @@ object KtvEqualizer {
             ensureLevelsFor(eq.numberOfBands.toInt())
             eq.enabled = enabled
             applyTo(eq)
-            effects[session] = Entry(eq)
+            effects[session] = Entry(eq).also { it.appliedVersion = settingsVersion }
             Log.i(TAG, "attached session=$session bands=${eq.numberOfBands} enabled=$enabled")
         }.onFailure { Log.w(TAG, "attach session=$session failed: ${it.message}") }
     }

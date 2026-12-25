@@ -37,7 +37,15 @@ class LocalRemoteServer(private val context: Context) {
             ApiResponse(404, "{\"ok\":false,\"code\":\"NOT_FOUND\",\"error\":\"接口不存在\"}")
     }
 
-    private var pool = Executors.newCachedThreadPool()
+    private var pool = newLowPriorityPool()
+
+    private fun newLowPriorityPool() = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "ktv-remote-http").apply {
+            isDaemon = true
+            // 手机端每秒轮询状态，后台网络线程不得抢占电视端遥控/播放主线程。
+            priority = Thread.NORM_PRIORITY - 2
+        }
+    }
     @Volatile private var running = false
     @Volatile private var boundAddress: String? = null
     @Volatile private var boundPort = -1
@@ -55,7 +63,7 @@ class LocalRemoteServer(private val context: Context) {
             lastError = "请先连接 Wi-Fi 或有线局域网"
             return false
         }
-        if (pool.isShutdown) pool = Executors.newCachedThreadPool()
+        if (pool.isShutdown) pool = newLowPriorityPool()
         var candidate: ServerSocket? = null
         for (port in 8765..8775) {
             try {

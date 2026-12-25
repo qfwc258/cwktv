@@ -803,11 +803,12 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
     private fun hasNameTrim(): Boolean {
         nameTrimAvailable?.let { return it }
         val probed = runCatching {
-            database?.rawQuery("PRAGMA table_info(songs)", null)?.use { c ->
+            val db = database ?: return@runCatching false
+            db.rawQuery("PRAGMA table_info(songs)", null)?.use { c ->
                 val cols = HashSet<String>()
                 while (c.moveToNext()) cols.add(c.getString(1).lowercase(Locale.ROOT))
                 cols.contains("name_trim")
-            }
+            } == true
         }.getOrDefault(false)
         nameTrimAvailable = probed
         return probed

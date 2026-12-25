@@ -2478,7 +2478,7 @@ class MainActivity : AppCompatActivity() {
         onDismiss: (() -> Unit)? = null,
     ): AlertDialog {
         val sourcePage = currentPage
-        val sourceView = runCatching { window.decorView.findFocus() }.getOrNull()
+        val sourceView = runCatching { window?.decorView?.findFocus() }.getOrNull()
         val sourceFocus = runCatching { captureFocusBookmark(sourceView) }.getOrDefault(null)
         setOnShowListener {
             listView?.apply {
@@ -2586,7 +2586,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun AlertDialog.restoreSourceFocusOnDismiss(): AlertDialog {
         val sourcePage = currentPage
-        val sourceView = runCatching { window.decorView.findFocus() }.getOrNull()
+        val sourceView = runCatching { window?.decorView?.findFocus() }.getOrNull()
         val sourceFocus = runCatching { captureFocusBookmark(sourceView) }.getOrDefault(null)
         setOnDismissListener {
             runCatching {

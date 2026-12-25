@@ -420,14 +420,13 @@ object CatalogRegistry {
     private fun mergedRows(
         cacheKey: String,
         fetch: (Source) -> MutableList<Array<String?>>,
-        keySelector: (Array<String?>) -> String = { rowKey(it) },
     ): List<Array<String?>> =
         cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
             for (src in sources) {
                 for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
-                    if (seen.add(keySelector(item))) out.add(item)
+                    if (seen.add(rowKey(item))) out.add(item)
                 }
             }
             out
@@ -437,6 +436,21 @@ object CatalogRegistry {
     private fun singerRowKey(r: Array<String?>): String =
         (r.getOrNull(1).orEmpty().ifEmpty { r.getOrNull(0).orEmpty() })
             .trim().lowercase(Locale.ROOT)
+
+    private fun mergedSingerRows(
+        cacheKey: String,
+        fetch: (Source) -> MutableList<Array<String?>>,
+    ): List<Array<String?>> =
+        cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
+            val seen = HashSet<String>()
+            val out = ArrayList<Array<String?>>()
+            for (src in sources) {
+                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+                    if (seen.add(singerRowKey(item))) out.add(item)
+                }
+            }
+            out
+        }
 
     private fun <T> takePage(all: List<T>, offset: Int, limit: Int): MutableList<T> {
         if (limit <= 0 || offset < 0 || offset >= all.size) return mutableListOf()
@@ -455,8 +469,14 @@ object CatalogRegistry {
         limit: Int,
         cacheKey: String,
         fetch: (Source) -> MutableList<Array<String?>>,
-        keySelector: (Array<String?>) -> String = { rowKey(it) },
-    ): MutableList<Array<String?>> = withRead { takePage(mergedRows(cacheKey, fetch, keySelector), offset, limit) }
+    ): MutableList<Array<String?>> = withRead { takePage(mergedRows(cacheKey, fetch), offset, limit) }
+
+    private fun mergeSingerRows(
+        offset: Int,
+        limit: Int,
+        cacheKey: String,
+        fetch: (Source) -> MutableList<Array<String?>>,
+    ): MutableList<Array<String?>> = withRead { takePage(mergedSingerRows(cacheKey, fetch), offset, limit) }
 
     // ────────────────────── 与 MuseDatabase 对齐的查询 API ──────────────────────
 
@@ -539,13 +559,13 @@ object CatalogRegistry {
     }
 
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit, "searchSingers|$keyword|$area|$type", ::singerRowKey) { src -> src.on(
+        mergeSingerRows(offset, limit, "searchSingers|$keyword|$area|$type") { src -> src.on(
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun searchSingerCount(keyword: String?, area: String?, type: String?): Int = withRead {
-        mergedRows("searchSingers|$keyword|$area|$type", ::singerRowKey) { src -> src.on(
+        mergedSingerRows("searchSingers|$keyword|$area|$type") { src -> src.on(
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
             { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
         ) }.size
@@ -605,13 +625,13 @@ object CatalogRegistry {
     }
 
     fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit, "singers|$area|$type", ::singerRowKey) { src -> src.on(
+        mergeSingerRows(offset, limit, "singers|$area|$type") { src -> src.on(
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun singerCount(area: String? = null, type: String? = null): Int = withRead {
-        mergedRows("singers|$area|$type", ::singerRowKey) { src -> src.on(
+        mergedSingerRows("singers|$area|$type") { src -> src.on(
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
             { it.singers(area, type, 0, MAX_MERGE_ROWS) },
         ) }.size

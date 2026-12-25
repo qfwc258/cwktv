@@ -4168,14 +4168,16 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
         }
-        val results = ArrayList<Song>()
+        // 弹窗行可为「歌手直达」或「歌曲」，输入歌手名时两类结果同时呈现。
+        class PhoneSearchRow(val singer: Array<String?>? = null, val song: Song? = null)
+        val results = ArrayList<PhoneSearchRow>()
         val listView = ListView(this).apply {
             dividerHeight = dp(1)
             setBackgroundColor(Color.TRANSPARENT)
         }
         val adapter = object : BaseAdapter() {
             override fun getCount(): Int = results.size
-            override fun getItem(position: Int): Song = results[position]
+            override fun getItem(position: Int): PhoneSearchRow = results[position]
             override fun getItemId(position: Int): Long = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
                 val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
@@ -4183,8 +4185,17 @@ class MainActivity : AppCompatActivity() {
                     setTextColor(Color.WHITE)
                     setPadding(dp(10), dp(10), dp(10), dp(10))
                 }
-                val s = results[position]
-                tv.text = "${s.title.orEmpty()}  -  ${s.singer.orEmpty()}"
+                val row = results[position]
+                if (row.singer != null) {
+                    tv.text = "歌星  ${row.singer.getOrNull(1).orEmpty()}"
+                    tv.setTypeface(null, android.graphics.Typeface.BOLD)
+                    tv.setTextColor(Color.rgb(255, 138, 176))
+                } else {
+                    val s = row.song
+                    tv.text = "${s?.title.orEmpty()}  -  ${s?.singer.orEmpty()}"
+                    tv.setTypeface(null, android.graphics.Typeface.NORMAL)
+                    tv.setTextColor(Color.WHITE)
+                }
                 return tv
             }
         }
@@ -4221,13 +4232,21 @@ class MainActivity : AppCompatActivity() {
         fun runSearch(query: String) {
             val version = ++searchVersion
             io.execute {
-                val found = if (!library.muse.isAvailable()) mutableListOf<Song>()
-                else if (query.isEmpty()) library.muse.hotSongs(0, 30)
-                else library.muse.searchSongsAny(query, 0, 30)
+                // 走「首屏快速路径」：逐库只取 30 条，避免逐字输入触发 2000 行全表合并。
+                val available = library.muse.isAvailable()
+                val songs = if (!available) mutableListOf<Song>()
+                else library.muse.searchSongsAnyQuick(query, 30)
+                // 命中歌手时额外给出「歌星直达」行，点击直接进入该歌手歌曲列表。
+                val singers = if (!available || query.isEmpty()) mutableListOf<Array<String?>>()
+                else runCatching { library.muse.searchSingersQuick(query, 3) }
+                    .getOrDefault(mutableListOf())
+                val rows = ArrayList<PhoneSearchRow>()
+                singers.forEach { rows.add(PhoneSearchRow(singer = it)) }
+                songs.forEach { rows.add(PhoneSearchRow(song = it)) }
                 main.post {
                     if (version != searchVersion || !dialog.isShowing) return@post
                     results.clear()
-                    results.addAll(found)
+                    results.addAll(rows)
                     adapter.notifyDataSetChanged()
                 }
             }
@@ -4253,10 +4272,16 @@ class MainActivity : AppCompatActivity() {
             } else false
         })
         listView.onItemClickListener = OnItemClickListener { _, _, position, _ ->
-            val song = results.getOrNull(position) ?: return@OnItemClickListener
+            val row = results.getOrNull(position) ?: return@OnItemClickListener
             dialog.dismiss()
-            runCatching { handleSong(song) }
-                .onFailure { toast("点歌失败：${it.message}") }
+            if (row.singer != null) {
+                loadSingerSongs(row.singer.getOrNull(0), row.singer.getOrNull(1))
+            } else {
+                row.song?.let { song ->
+                    runCatching { handleSong(song) }
+                        .onFailure { toast("点歌失败：${it.message}") }
+                }
+            }
         }
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {

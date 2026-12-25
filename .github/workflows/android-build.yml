@@ -62,7 +62,7 @@ jobs:
           CODE=$((VERSION_CODE + GITHUB_RUN_NUMBER))
           echo "name=$VERSION_NAME_BASE" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VERSION_NAME_BASE}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION_NAME_BASE}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
       - name: 构建 APK（Gradle，含 lintVitalRelease 闸门，沿用原签名并按 ABI 分包）
@@ -151,7 +151,7 @@ jobs:
           gh release create "$TAG" \
             "cwktv-v${VER_NAME}-arm64.apk" \
             "cwktv-v${VER_NAME}-armv7a.apk" \
-            --title "麦动 KTV v${VER_NAME} build.${{ github.run_number }}" \
+            --title "麦动 KTV v${VER_NAME}" \
             --notes-file RELEASE_NOTES.txt \
             --latest
 

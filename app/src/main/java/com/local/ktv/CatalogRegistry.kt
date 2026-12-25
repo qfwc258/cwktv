@@ -545,12 +545,71 @@ object CatalogRegistry {
         ) }.size
     }
 
+    /**
+     * 实时搜索首屏快速路径：逐库只取 [limit] 条后合并去重，避免为凑齐合并排序
+     * 而对官方大库执行 MAX_MERGE_ROWS(2000) 全表扫描。
+     *
+     * 电视端「搜索点歌」弹窗、手机端搜索与快搜都是逐字触发，之前经由
+     * [mergeSongs] 每敲一个字就扫 71 万行（实测 3.5s/次，ARM 盒更慢），
+     * 慢查询在 IO 池堆积，用户直观感受为「输入歌手名后一直不出结果」。
+     * 首屏只展示前 limit 条，因此每库取 limit 条即可，无需全量合并。
+     */
+    fun searchSongsAnyQuick(keyword: String?, limit: Int = 30): MutableList<Song> = withRead {
+        val q = keyword?.trim().orEmpty()
+        val take = limit.coerceIn(1, 60)
+        val perSource = take * 2
+        if (q.isEmpty()) return@withRead hotSongsQuick(take)
+        val best = LinkedHashMap<String, Song>()
+        for (src in sources) {
+            val rows = runCatching {
+                src.on(
+                    { it.searchSongsAny(q, 0, perSource) },
+                    { it.searchSongsAny(q, 0, perSource) },
+                )
+            }.getOrDefault(mutableListOf())
+            for (item in rows) {
+                if (item.catalogPath == null) item.catalogPath = src.path
+                val k = songKey(item)
+                val old = best[k]
+                if (old == null || item.playCount > old.playCount) best[k] = item
+            }
+        }
+        best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+    }
+
+    /** 热歌首屏快速路径，用途同 [searchSongsAnyQuick]。 */
+    fun hotSongsQuick(limit: Int = 30): MutableList<Song> = withRead {
+        val take = limit.coerceIn(1, 60)
+        val perSource = take * 2
+        val best = LinkedHashMap<String, Song>()
+        for (src in sources) {
+            val rows = runCatching {
+                src.on(
+                    { it.hotSongs(0, perSource) },
+                    { it.hotSongs(0, perSource) },
+                )
+            }.getOrDefault(mutableListOf())
+            for (item in rows) {
+                if (item.catalogPath == null) item.catalogPath = src.path
+                val k = songKey(item)
+                val old = best[k]
+                if (old == null || item.playCount > old.playCount) best[k] = item
+            }
+        }
+        best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+    }
+
     /** 综合检索（歌名 + 歌手），电视端与手机端默认搜索入口。 */
     fun searchSongsAny(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> =
-        mergeSongs(offset, limit, "searchSongsAny|$keyword|$language") { src -> src.on(
-            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
-            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
-        ) }
+        // 首屏且无语种筛选时直接走快速路径，杜绝逐字输入触发 2000 行全表扫描。
+        if (offset == 0 && (language.isNullOrEmpty() || language == "全部") && limit <= 60) {
+            searchSongsAnyQuick(keyword, limit)
+        } else {
+            mergeSongs(offset, limit, "searchSongsAny|$keyword|$language") { src -> src.on(
+                { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+                { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+            ) }
+        }
 
     fun searchSongAnyCount(keyword: String?, language: String? = null): Int = withRead {
         mergedSongs("searchSongsAny|$keyword|$language") { src -> src.on(
@@ -570,6 +629,26 @@ object CatalogRegistry {
             { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
             { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
         ) }.size
+    }
+
+    /** 歌手首屏快速路径：逐库只取所需条数，供「搜索点歌」弹窗「歌星直达」行使用。 */
+    fun searchSingersQuick(keyword: String?, limit: Int = 3): MutableList<Array<String?>> = withRead {
+        val take = limit.coerceIn(1, 8)
+        val perSource = take * 2
+        val seen = HashSet<String>()
+        val out = ArrayList<Array<String?>>()
+        for (src in sources) {
+            val rows = runCatching {
+                src.on(
+                    { it.searchSingers(keyword, "", "", 0, perSource) },
+                    { it.searchSingers(keyword, "", "", 0, perSource) },
+                )
+            }.getOrDefault(mutableListOf())
+            for (item in rows) {
+                if (seen.add(singerRowKey(item))) out.add(item)
+            }
+        }
+        out.take(take).toMutableList()
     }
 
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =

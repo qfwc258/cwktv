@@ -9921,11 +9921,15 @@ class MainActivity : AppCompatActivity() {
         browseMode = "ordered"
         browseParam = ""
         browsePage = 0
+        // 已点列表一次性全量展示，不分页；同步重置分页状态，避免沿用上一页的「第2/1页」。
+        browseTotalCount = orderQueue.size
+        browseTotalPages = 1
         // 直接更新歌曲列表
         visibleSongs.clear()
         visibleSongs.addAll(orderQueue)
         updateCategories()
         renderSongList()
+        updatePageInfo()
         updateOrderBadge()
     }
 
@@ -9942,6 +9946,8 @@ class MainActivity : AppCompatActivity() {
         browseMode = "downloads"
         browseParam = ""
         browsePage = 0
+        browseTotalCount = downloads.size
+        browseTotalPages = 1
         // The original download page is a task queue. Completed files move to the local-song page.
         visibleSongs.clear()
         for (task in downloads) {
@@ -9952,6 +9958,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateCategories()
         renderSongList()
+        updatePageInfo()
     }
 
     private fun loadLocalCatalogPage() {

@@ -4223,7 +4223,7 @@ class MainActivity : AppCompatActivity() {
             io.execute {
                 val found = if (!library.muse.isAvailable()) mutableListOf<Song>()
                 else if (query.isEmpty()) library.muse.hotSongs(0, 30)
-                else library.muse.searchSongs(query, 0, 30)
+                else library.muse.searchSongsAny(query, 0, 30)
                 main.post {
                     if (version != searchVersion || !dialog.isShowing) return@post
                     results.clear()
@@ -5225,15 +5225,17 @@ class MainActivity : AppCompatActivity() {
                     if (viaCatalog) CatalogRegistry.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
                     else library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
                 } else {
-                    if (viaCatalog) CatalogRegistry.searchSongs(keyword, offset, pageSize + 1)
-                    else library.muse.searchSongs(keyword, offset, pageSize + 1)
+                    // 默认「歌曲」模式同时匹配歌名与歌手，避免输入歌手名搜不到该歌手的歌。
+                    if (viaCatalog) CatalogRegistry.searchSongsAny(keyword, offset, pageSize + 1)
+                    else library.muse.searchSongsAny(keyword, offset, pageSize + 1)
                 }
             }
             else -> library.allSongs().asSequence().filter { song ->
                 isVisibleSong(song) && if (type == "singer") {
                     song.singer.orEmpty().contains(keyword, true)
                 } else {
-                    (song.title.orEmpty() + " " + song.pinyin.orEmpty()).contains(keyword, true)
+                    (song.title.orEmpty() + " " + song.singer.orEmpty() + " " + song.pinyin.orEmpty())
+                        .contains(keyword, true)
                 }
             }.drop(offset).take(pageSize + 1).toMutableList()
         }
@@ -9959,7 +9961,7 @@ class MainActivity : AppCompatActivity() {
             val songs = if (requestedQuery.isEmpty()) {
                 library.muse.hotSongs(requestedPage * 6, 6)
             } else {
-                library.muse.searchSongs(requestedQuery, requestedPage * 6, 6)
+                library.muse.searchSongsAny(requestedQuery, requestedPage * 6, 6)
             }
             val singers = if (requestedQuery.isEmpty()) {
                 library.muse.singers("", "", requestedPage * 4, 4)
@@ -9969,7 +9971,7 @@ class MainActivity : AppCompatActivity() {
             val total = if (requestedQuery.isEmpty()) {
                 library.muse.songCount()
             } else {
-                library.muse.searchSongCount(requestedQuery)
+                library.muse.searchSongAnyCount(requestedQuery)
             }
             main.post {
                 if (requestVersion != browseRequestVersion || browseMode != "quick" ||
@@ -11233,8 +11235,8 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     "search" -> {
-                        songs = library.muse.searchSongs(key.param, offset, key.pageSize, key.language)
-                        if (total < 0) total = library.muse.searchSongCount(key.param, key.language)
+                        songs = library.muse.searchSongsAny(key.param, offset, key.pageSize, key.language)
+                        if (total < 0) total = library.muse.searchSongAnyCount(key.param, key.language)
                     }
 
                     "favorite" -> {

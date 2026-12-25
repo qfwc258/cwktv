@@ -527,6 +527,48 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return count("$cond${if (langCond.isEmpty()) "" else " AND $langCond"}", args.toTypedArray())
     }
 
+    /** 综合检索：歌名列 + 歌手名/拼音列同时匹配，供电视端与手机端默认搜索使用。 */
+    fun searchSongsAny(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return hotSongs(offset, limit)
+        val args = ArrayList<String>()
+        val nameArgs = ArrayList<String>()
+        val nameCond = nameCondition(q, nameArgs)
+        val singerArgs = ArrayList<String>()
+        val singerCond = singerCondition(q, singerArgs)
+        val langArgs = ArrayList<String>()
+        val langCond = languageCondition(language, langArgs)
+        val where = StringBuilder("($nameCond OR $singerCond)")
+        val ordered = ArrayList<String>()
+        ordered += nameArgs
+        ordered += singerArgs
+        if (langCond.isNotEmpty()) {
+            where.append(" AND ").append(langCond)
+            ordered += langArgs
+        }
+        return query(where.toString(), ordered.toTypedArray(), orderByHot(), limit, offset)
+    }
+
+    fun searchSongAnyCount(keyword: String?, language: String? = null): Int {
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return songCount()
+        val nameArgs = ArrayList<String>()
+        val nameCond = nameCondition(q, nameArgs)
+        val singerArgs = ArrayList<String>()
+        val singerCond = singerCondition(q, singerArgs)
+        val langArgs = ArrayList<String>()
+        val langCond = languageCondition(language, langArgs)
+        val where = StringBuilder("($nameCond OR $singerCond)")
+        val ordered = ArrayList<String>()
+        ordered += nameArgs
+        ordered += singerArgs
+        if (langCond.isNotEmpty()) {
+            where.append(" AND ").append(langCond)
+            ordered += langArgs
+        }
+        return count(where.toString(), ordered.toTypedArray())
+    }
+
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> {
         val q = keyword?.trim().orEmpty()
         if (q.isEmpty()) return hotSongs(offset, limit)

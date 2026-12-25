@@ -545,6 +545,20 @@ object CatalogRegistry {
         ) }.size
     }
 
+    /** 综合检索（歌名 + 歌手），电视端与手机端默认搜索入口。 */
+    fun searchSongsAny(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> =
+        mergeSongs(offset, limit, "searchSongsAny|$keyword|$language") { src -> src.on(
+            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+        ) }
+
+    fun searchSongAnyCount(keyword: String?, language: String? = null): Int = withRead {
+        mergedSongs("searchSongsAny|$keyword|$language") { src -> src.on(
+            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
+        ) }.size
+    }
+
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "searchSongsBySingerKeyword|$keyword") { src -> src.on(
             { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },

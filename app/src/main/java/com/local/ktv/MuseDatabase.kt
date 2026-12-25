@@ -37,7 +37,10 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
             )
             database?.isOpen == true
         }.onFailure { Log.e(TAG, "打开曲库数据库失败: ${file.absolutePath}", it) }.getOrDefault(false)
-        if (available) cdnPath = readCdnPath()
+        if (available) {
+            singerColumnsCache = null
+            cdnPath = readCdnPath()
+        }
         return available
     }
 
@@ -110,6 +113,74 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
             "SELECT COUNT(*) FROM (SELECT 1 FROM songs WHERE deleted_at IS NULL " +
                 "AND $condition$languageCondition LIMIT ?)",
             args.toTypedArray(),
+        )
+    }
+
+    /**
+     * 综合检索：同时匹配歌名与歌手（含歌手拼音列），供电视端「搜索点歌」弹窗、
+     * 电视端主搜索页与手机端默认「歌曲」模式使用。
+     *
+     * 此前这些入口只按歌名检索，输入「林俊杰」等歌手名时完全搜不到该歌手的歌，
+     * 用户直观感受就是「无法搜索歌手」。这里用 EXISTS 关联 song_singer_relations
+     * + singers，仅在歌名条件不命中时由SQLite短路执行，避免无条件全表关联。
+     */
+    fun searchSongsAny(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> {
+        compat?.let { return it.searchSongsAny(keyword, offset, limit, language) }
+        val query = keyword?.trim().orEmpty()
+        if (query.isEmpty()) return hotSongs(offset, limit)
+        val nameArgs = mutableListOf<String>()
+        val nameCond = songKeywordCondition(query, nameArgs)
+        val singerArgs = mutableListOf<String>()
+        val singerCond = singerKeywordCondition(query, "sg.", singerArgs)
+        val singerExists = "EXISTS (SELECT 1 FROM song_singer_relations ssr " +
+            "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
+            "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCond)"
+        val languageCondition = if (!language.isNullOrEmpty() && language != "全部") {
+            " AND s.lang=?"
+        } else {
+            ""
+        }
+        // 占位符顺序须与 SQL 严格一致：歌名条件 → 歌手条件 → 语种 → LIMIT → OFFSET。
+        val args = ArrayList<String>()
+        args += nameArgs
+        args += singerArgs
+        if (languageCondition.isNotEmpty()) args += language.orEmpty()
+        args += limit.toString()
+        args += offset.toString()
+        return songs(
+            "$SONG_SELECT WHERE s.deleted_at IS NULL " +
+                "AND ($nameCond OR $singerExists)$languageCondition " +
+                "$RECOMMEND_ORDER, s.name ASC LIMIT ? OFFSET ?",
+            args.toTypedArray(),
+        )
+    }
+
+    fun searchSongAnyCount(keyword: String?, language: String? = null): Int {
+        compat?.let { return it.searchSongAnyCount(keyword, language) }
+        val query = keyword?.trim().orEmpty()
+        if (query.isEmpty()) return songCount()
+        val nameArgs = mutableListOf<String>()
+        val nameCond = songKeywordCondition(query, nameArgs, tableAlias = "")
+        val singerArgs = mutableListOf<String>()
+        val singerCond = singerKeywordCondition(query, "sg.", singerArgs)
+        val singerExists = "EXISTS (SELECT 1 FROM song_singer_relations ssr " +
+            "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
+            "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCond)"
+        val languageCondition = if (!language.isNullOrEmpty() && language != "全部") {
+            " AND lang=?"
+        } else {
+            ""
+        }
+        // 占位符顺序须与 SQL 严格一致：歌名条件 → 歌手条件 → 语种 → LIMIT。
+        val ordered = ArrayList<String>()
+        ordered += nameArgs
+        ordered += singerArgs
+        if (languageCondition.isNotEmpty()) ordered += language.orEmpty()
+        ordered += SEARCH_COUNT_CAP.toString()
+        return count(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM songs s WHERE s.deleted_at IS NULL " +
+                "AND ($nameCond OR $singerExists)$languageCondition LIMIT ?)",
+            ordered.toTypedArray(),
         )
     }
 
@@ -698,16 +769,19 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         val cols = singerColumns()
         val latin = query.all { it.code < 128 }
         val clauses = ArrayList<String>()
-        if (latin) {
+        // 拼音列候选：官方 Muse 库通常为 name_cap(首字母)/name_full(全拼)，
+        // 兼容其它导出库可能使用的 pinyin/spell/initials 等命名（仅拼装实际存在的列）。
+        val pinyinCols = listOf("name_cap", "name_full", "name_pinyin", "pinyin", "pinyin_full",
+            "spell", "spell_full", "initials", "initial", "py", "jp", "abbr")
+            .filter { cols.contains(it) }
+        if (latin && pinyinCols.isNotEmpty()) {
             val escaped = query.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
             val upperPattern = escaped.uppercase(Locale.ROOT) + "*"
             val lowerPattern = escaped.lowercase(Locale.ROOT) + "*"
-            for (col in listOf("name_cap", "name_full")) {
-                if (cols.contains(col)) {
-                    args += upperPattern
-                    args += lowerPattern
-                    clauses += "(${tableAlias}$col GLOB ? OR ${tableAlias}$col GLOB ?)"
-                }
+            for (col in pinyinCols) {
+                args += upperPattern
+                args += lowerPattern
+                clauses += "(${tableAlias}$col GLOB ? OR ${tableAlias}$col GLOB ?)"
             }
         }
         // 中文查询、无拼音列、或英文/数字歌手名：都在文本列上做包含匹配。

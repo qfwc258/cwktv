@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 首页右侧固定推荐卡的底部渐变遮罩：让标题在任意主题海报上都清晰可读，并统一圆角描边 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#00000000"
+        android:centerColor="#3D000000"
+        android:endColor="#D4000000"
+        android:type="linear" />
+    <corners android:radius="12dp" />
+    <stroke android:width="1dp" android:color="#2BFFFFFF" />
+</shape>

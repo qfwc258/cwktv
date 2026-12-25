@@ -434,25 +434,7 @@ class MainActivity : AppCompatActivity() {
             showFullScreenPlayer()
         }
     }
-    private var homeBannerIndex = 0
-    // 与金调 KTV 一致仅 3 张: 新歌榜 / 戏曲 / 广场舞。
-    private val homeBanners = intArrayOf(
-        R.drawable.home_banner_0,
-        R.drawable.home_banner_1,
-        R.drawable.home_banner_2,
-    )
-    /** 预解码的 3 张首页海报，避免每 5s 切换时解码大图造成掉帧/GC 停顿。 */
-    private val homeBannerDrawables: List<android.graphics.drawable.Drawable?> by lazy {
-        homeBanners.map { res -> runCatching { ContextCompat.getDrawable(this, res) }.getOrNull() }
-    }
-    private val homeBannerRunnable = object : Runnable {
-        override fun run() {
-            homeBannerIndex = (homeBannerIndex + 1) % homeBanners.size
-            homeBannerDrawables[homeBannerIndex]?.let { homePosterView?.background = it }
-            textPosterPage?.text = "${homeBannerIndex + 1}/${homeBanners.size}"
-            main.postDelayed(this, 5000L)
-        }
-    }
+    // 首页右侧固定推荐入口：新歌榜 / 戏曲 / 广场舞（常驻三卡，不再轮播）。
     private var originalVocal = true
     private var vocalChannelMode = "自动"
     private var musicVolume = KtvStore.DEFAULT_MUSIC_VOLUME
@@ -1059,7 +1041,6 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         io.shutdownNow()
         main.removeCallbacks(lyricTicker)
-        main.removeCallbacks(homeBannerRunnable)
         main.removeCallbacks(autoFullscreenRunnable)
         main.removeCallbacks(remoteNetworkMonitor)
         KtvNetworkMonitor.stop()
@@ -6815,7 +6796,15 @@ class MainActivity : AppCompatActivity() {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastAutoAdvanceAtMs < 800L) return@OnCompletionListener
             lastAutoAdvanceAtMs = nowMs
-            main.post(Runnable { playNext(true) })
+            // 带着 generation 投递：若用户在回调执行前已手动切歌，playbackGeneration 已变，
+            // 这次自动续播必须作废，否则会紧接着把新歌也切掉，表现为「切一次跳两首」。
+            val completionGeneration = generation
+            main.post(Runnable {
+                if (completionGeneration != playbackGeneration || currentSong?.equals(song) != true) {
+                    return@Runnable
+                }
+                playNext(true)
+            })
         })
         player!!.setOnErrorListener(MediaPlayer.OnErrorListener { mp: MediaPlayer?, what: Int, extra: Int ->
             if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnErrorListener true
@@ -6826,16 +6815,21 @@ class MainActivity : AppCompatActivity() {
                 "PLAY-ERR id=${song?.let(::extractTid)} title=${song?.title} what=$what extra=$extra" +
                     (if (hasPlayableLocalFile(song)) " local" else " stream"),
             )
+            val errorGeneration = generation
             if (songRetryCount < 2 && song != null && hasPlayableLocalFile(song)) {
                 songRetryCount++
                 val retry = songRetryCount
                 main.postDelayed(Runnable {
+                    if (errorGeneration != playbackGeneration || currentSong?.equals(song) != true) return@Runnable
                     toast("播放重试 " + retry + "/2")
                     playLocalFile(song)
                 }, 700L * retry)
             } else {
                 songRetryCount = 0
-                main.post(Runnable { this.playNext() })
+                main.post(Runnable {
+                    if (errorGeneration != playbackGeneration) return@Runnable
+                    this.playNext()
+                })
             }
             true
         })
@@ -6844,13 +6838,10 @@ class MainActivity : AppCompatActivity() {
     private fun switchToLocalPlayback(song: Song?) {
         if (currentSong == null || !currentSong!!.equals(song)) return
         if (song == null || !hasPlayableLocalFile(song)) return
-        var pos = 0
-        try {
-            pos = player!!.currentPosition
-        } catch (ignored: Exception) {
-        }
+        // 边下边播切到本地文件时一律从 0 秒开始：此前沿用在线流 currentPosition，
+        // 在线源与本地文件时长/进度不一致时会出现「没从头播放」甚至一打开就播完跳歌。
         player!!.stopPlayback()
-        playLocalFile(song, pos)
+        playLocalFile(song)
     }
 
     /**
@@ -7196,9 +7187,16 @@ class MainActivity : AppCompatActivity() {
 
     /** 按稳定 ID 从已点队列移除歌曲(等价于移除“当前播放”，但不依赖对象实例相等)。 */
     private fun removeFromQueueByStableId(song: Song) {
-        val id = stableId(song)
-        val index = orderQueue!!.indexOfFirst { stableId(it) == id }
-        if (index >= 0) orderQueue!!.removeAt(index)
+        val queue = orderQueue ?: return
+        // 多曲库并用时不同库的歌曲可能拥有相同的数字 id，先按「id#来源库哈希」精确匹配，
+        // 未命中再回退 stableId，避免误删队列里的另一首歌导致跳歌或重播当前歌。
+        val remoteId = remoteSongId(song)
+        var index = queue.indexOfFirst { remoteSongId(it) == remoteId }
+        if (index < 0) {
+            val id = stableId(song)
+            index = queue.indexOfFirst { stableId(it) == id }
+        }
+        if (index >= 0) queue.removeAt(index)
     }
 
     /**
@@ -8305,9 +8303,10 @@ class MainActivity : AppCompatActivity() {
     private var homeCardFavorite: TextView? = null
     private var homeCardCategory: TextView? = null
 
-    /** 新歌榜海报分页  */
-    private var textPosterPage: TextView? = null
-    private var homePosterView: View? = null
+    /** 首页右侧固定推荐卡（新歌榜 / 戏曲 / 广场舞） */
+    private var homeBannerNew: View? = null
+    private var homeBannerOpera: View? = null
+    private var homeBannerDance: View? = null
 
     /** 当前歌曲顶部提示(用于子页面左列)  */
     private var textCurrentSongTip: TextView? = null
@@ -8566,7 +8565,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        textPosterPage = findViewById<TextView?>(R.id.text_poster_page)
+        homeBannerNew = findViewById<View?>(R.id.home_banner_new)
+        homeBannerOpera = findViewById<View?>(R.id.home_banner_opera)
+        homeBannerDance = findViewById<View?>(R.id.home_banner_dance)
 
         // ===== 子页面外壳 =====
         textCurrentSongTip = findViewById<TextView?>(R.id.text_current_song_tip)
@@ -8611,12 +8612,19 @@ class MainActivity : AppCompatActivity() {
         if (homeCardRegular != null) homeCardRegular!!.setOnClickListener(View.OnClickListener { v: View? -> loadSangHistory() })
         if (homeCardFavorite != null) homeCardFavorite!!.setOnClickListener(View.OnClickListener { v: View? -> loadFavorites() })
         if (homeCardCategory != null) homeCardCategory!!.setOnClickListener(View.OnClickListener { v: View? -> loadCategoryPlaylists() })
-        val homePoster = findViewById<View?>(R.id.home_poster_container)
-        homePosterView = homePoster
-        textPosterPage?.text = "1/${homeBanners.size}"
-        main.removeCallbacks(homeBannerRunnable)
-        main.postDelayed(homeBannerRunnable, 5000L)
-        if (homePoster != null) homePoster.setOnClickListener(View.OnClickListener { v: View? -> openHomeBannerTarget(homeBannerIndex) })
+        // 右侧三张固定推荐卡：常驻显示、各自可聚焦直达，安装统一 TV 焦点高亮。
+        homeBannerNew?.apply {
+            setOnClickListener { openHomeBannerTarget(0) }
+            TvFocusStyler.installAction(this)
+        }
+        homeBannerOpera?.apply {
+            setOnClickListener { openHomeBannerTarget(1) }
+            TvFocusStyler.installAction(this)
+        }
+        homeBannerDance?.apply {
+            setOnClickListener { openHomeBannerTarget(2) }
+            TvFocusStyler.installAction(this)
+        }
         // 原版始终保留同一个视频窗口，仅在首页、子页和全屏间调整边界。
         // 两个 XML View 只用于提供精确的布局锚点，避免页面操作重建解码 Surface。
         homeVideoPlaceholder?.visibility = View.GONE
@@ -8726,11 +8734,12 @@ class MainActivity : AppCompatActivity() {
             btnBottomGuess, btnBottomMobileOrder, btnBottomSettings, btnBottomExit, btnBack, btnPrevPage, btnNextPage,
             homeCardRank, homeCardSong, homeCardSinger, homeCardLocal, homeCardRegular,
             homeCardFavorite, homeCardCategory,
+            homeBannerNew, homeBannerOpera, homeBannerDance,
         ).forEach(::installPressFeedback)
-        // 播放画面宿主/海报是「表面型」View: 不能套焦点/按下填充,
-        // 否则触摸一次就会用纯色层盖住整个播放画面或海报(见 TvFocusStyler.suppressFill)。
-        listOfNotNull(homePlayerHost, subPagePlayerHost, homePoster).forEach(TvFocusStyler::suppressFill)
-        (homePoster as? FrameLayout)?.foreground = ContextCompat.getDrawable(this, R.drawable.bg_player_focus)
+        // 播放画面宿主是「表面型」View: 不能套焦点/按下填充,
+        // 否则触摸一次就会用纯色层盖住整个播放画面(见 TvFocusStyler.suppressFill)。
+        // 右侧三张推荐卡为可聚焦选项，保留统一焦点高亮，不做表面抑制。
+        listOfNotNull(homePlayerHost, subPagePlayerHost).forEach(TvFocusStyler::suppressFill)
         configureTvFocusNavigation()
         prepareTvFocusableTree(window.decorView)
 
@@ -9451,8 +9460,8 @@ class MainActivity : AppCompatActivity() {
         btnTopVocal?.nextFocusDownId = R.id.home_card_rank
         btnTopNext?.nextFocusDownId = R.id.home_card_rank
         btnTopPause?.nextFocusDownId = R.id.home_card_rank
-        btnTopReplay?.nextFocusDownId = R.id.home_poster_container
-        btnTopTone?.nextFocusDownId = R.id.home_poster_container
+        btnTopReplay?.nextFocusDownId = R.id.home_banner_new
+        btnTopTone?.nextFocusDownId = R.id.home_banner_new
 
         homePlayerHost?.nextFocusUpId = R.id.btn_top_search
         homePlayerHost?.nextFocusDownId = R.id.home_card_regular
@@ -9461,17 +9470,17 @@ class MainActivity : AppCompatActivity() {
         homeCardRank?.nextFocusUpId = R.id.btn_top_pause
         homeCardRank?.nextFocusLeftId = R.id.home_player_container
         homeCardRank?.nextFocusDownId = R.id.home_card_song
-        homeCardRank?.nextFocusRightId = R.id.home_poster_container
+        homeCardRank?.nextFocusRightId = R.id.home_banner_new
         homeCardSong?.nextFocusUpId = R.id.home_card_rank
         homeCardSong?.nextFocusDownId = R.id.home_card_singer
-        homeCardSong?.nextFocusRightId = R.id.home_poster_container
+        homeCardSong?.nextFocusRightId = R.id.home_banner_opera
         homeCardSinger?.nextFocusUpId = R.id.home_card_song
         homeCardSinger?.nextFocusDownId = R.id.home_card_local
-        homeCardSinger?.nextFocusRightId = R.id.home_poster_container
+        homeCardSinger?.nextFocusRightId = R.id.home_banner_opera
         homeCardLocal?.nextFocusUpId = R.id.home_card_singer
         homeCardLocal?.nextFocusLeftId = R.id.home_card_category
         homeCardLocal?.nextFocusDownId = R.id.btn_bottom_settings
-        homeCardLocal?.nextFocusRightId = R.id.home_poster_container
+        homeCardLocal?.nextFocusRightId = R.id.home_banner_dance
         homeCardRegular?.nextFocusUpId = R.id.home_player_container
         homeCardRegular?.nextFocusRightId = R.id.home_card_favorite
         homeCardRegular?.nextFocusDownId = R.id.btn_bottom_guess
@@ -9483,9 +9492,16 @@ class MainActivity : AppCompatActivity() {
         homeCardCategory?.nextFocusLeftId = R.id.home_card_favorite
         homeCardCategory?.nextFocusRightId = R.id.home_card_local
         homeCardCategory?.nextFocusDownId = R.id.btn_bottom_settings
-        homePosterView?.nextFocusUpId = R.id.btn_top_tone
-        homePosterView?.nextFocusLeftId = R.id.home_card_song
-        homePosterView?.nextFocusDownId = R.id.btn_bottom_exit
+        // 右侧三张固定推荐卡的纵向焦点链，横向统一回到中间列。
+        homeBannerNew?.nextFocusUpId = R.id.btn_top_tone
+        homeBannerNew?.nextFocusLeftId = R.id.home_card_rank
+        homeBannerNew?.nextFocusDownId = R.id.home_banner_opera
+        homeBannerOpera?.nextFocusUpId = R.id.home_banner_new
+        homeBannerOpera?.nextFocusLeftId = R.id.home_card_song
+        homeBannerOpera?.nextFocusDownId = R.id.home_banner_dance
+        homeBannerDance?.nextFocusUpId = R.id.home_banner_opera
+        homeBannerDance?.nextFocusLeftId = R.id.home_card_local
+        homeBannerDance?.nextFocusDownId = R.id.btn_bottom_exit
 
         btnBottomGuess?.nextFocusUpId = R.id.home_card_regular
         btnBottomGuess?.nextFocusRightId = R.id.btn_bottom_mobile_order
@@ -9495,7 +9511,7 @@ class MainActivity : AppCompatActivity() {
         btnBottomSettings?.nextFocusUpId = R.id.home_card_local
         btnBottomSettings?.nextFocusLeftId = R.id.btn_bottom_mobile_order
         btnBottomSettings?.nextFocusRightId = R.id.btn_bottom_exit
-        btnBottomExit?.nextFocusUpId = R.id.home_poster_container
+        btnBottomExit?.nextFocusUpId = R.id.home_banner_dance
         btnBottomExit?.nextFocusLeftId = R.id.btn_bottom_settings
         if (DeviceProfile.isPhone(this)) {
             // 手机端隐藏了「扫码点歌」，焦点直接跳过该按钮。
@@ -9879,11 +9895,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 幻灯片(分类入口图)点击: 按当前轮播页跳转, 与金调 KTV 行为一致。
+     * 首页右侧固定推荐卡点击：常驻三卡各自直达，不再依赖轮播下标。
      * 0=新歌榜(榜单页选中新歌榜) 1=戏曲(剧种歌单网格) 2=广场舞(聚合歌单卡片)。
      */
     private fun openHomeBannerTarget(index: Int) {
-        when (index % homeBanners.size) {
+        when (index) {
             0 -> loadHotSongs("新歌榜")
             1 -> loadTagGroupPage("戏曲")
             else -> showKeywordPlaylistPage("广场舞")
@@ -10921,16 +10937,6 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("音画同步").setView(box).setMessage("重唱或切歌后生效")
             .setNegativeButton("关闭", null)
             .setPositiveButton("确认") { _, _ -> audioDelayMs = pendingDelay; saveState() }
-            .create().showForTv()
-    }
-
-    private fun showBannerConfigDialog() {
-        val labels = arrayOf("新歌", "戏曲", "广场舞")
-        val pending = booleanArrayOf(true, true, true)
-        val choices = dialogMultiChoiceGroup(labels, pending)
-        AlertDialog.Builder(this).setTitle("轮播图配置")
-            .setView(choices)
-            .setNegativeButton("关闭", null).setPositiveButton("确认", null)
             .create().showForTv()
     }
 

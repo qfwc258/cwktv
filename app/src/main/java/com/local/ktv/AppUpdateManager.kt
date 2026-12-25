@@ -126,7 +126,12 @@ object AppUpdateManager {
      */
     private fun selectApk(assets: org.json.JSONArray?): Triple<String, String, Long>? {
         if (assets == null || assets.length() == 0) return null
-        val preferArm64 = Build.SUPPORTED_ABIS.any { it.equals("arm64-v8a", ignoreCase = true) }
+        // 兼容 minSdk 19：Build.SUPPORTED_ABIS 自 API 21 才有，低版本一律按 32 位处理
+        val preferArm64 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            Build.SUPPORTED_ABIS.any { it.equals("arm64-v8a", ignoreCase = true) }
+        } else {
+            false
+        }
         val candidates = ArrayList<Triple<String, String, Long>>()
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
@@ -183,6 +188,7 @@ object AppUpdateManager {
                 } catch (_: Throwable) {
                     0
                 }
+                @Suppress("DEPRECATION")
                 val incomingCode = info?.versionCode ?: 0
                 require(incomingCode > installedCode) {
                     "安装包版本低于当前版本（$incomingCode <= $installedCode）"

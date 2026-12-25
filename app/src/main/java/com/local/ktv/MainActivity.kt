@@ -4940,6 +4940,8 @@ class MainActivity : AppCompatActivity() {
                 method == "GET" && path == "/api/v1/state" -> remoteOk(remoteStateJson())
                 method == "GET" && path == "/api/v1/songs" -> remoteOk(remoteSearchJson(query))
                 method == "GET" && path == "/api/v1/hot" -> remoteOk(remoteHotJson(query))
+                method == "GET" && path == "/api/v1/category/playlists" -> remoteOk(remoteCategoryPlaylistsJson(query))
+                method == "GET" && path == "/api/v1/category/songs" -> remoteOk(remoteCategorySongsJson(query))
                 method == "GET" && path == "/api/v1/queue" -> remoteOk(remoteQueueJson())
                 method == "POST" && path == "/api/v1/queue" -> remoteOrder(JSONObject(body))
                 method == "POST" && path == "/api/v1/player/actions" -> remotePlayerAction(JSONObject(body))
@@ -5243,6 +5245,66 @@ class MainActivity : AppCompatActivity() {
         while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
         return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
             .put("hasPrevious", page > 1).put("hasMore", hasMore)
+    }
+
+    /** 手机端「分类点歌」：官方歌单分类 + 本地曲库虚拟分类（热门/最新/语种/曲风）。 */
+    private fun remoteCategoryPlaylistsJson(query: Map<String, String>): JSONObject {
+        val keyword = query["q"].orEmpty().trim()
+        val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val pageSize = (query["pageSize"]?.toIntOrNull() ?: 30).coerceIn(1, 60)
+        val offset = (page - 1) * pageSize
+        val useMuse = library.muse.isAvailable()
+        var items: List<Array<String?>> = emptyList()
+        var total = 0
+        if (useMuse || CatalogRegistry.isOpen()) {
+            items = runCatching {
+                if (useMuse) library.muse.categoryPlaylists(keyword, offset, pageSize)
+                else CatalogRegistry.categoryPlaylists(keyword, offset, pageSize)
+            }.getOrNull() ?: emptyList()
+            total = runCatching {
+                if (useMuse) library.muse.categoryPlaylistCount(keyword)
+                else CatalogRegistry.categoryPlaylistCount(keyword)
+            }.getOrDefault(0)
+        }
+        val arr = JSONArray()
+        items.forEach { p ->
+            arr.put(JSONObject()
+                .put("id", p.getOrNull(0).orEmpty())
+                .put("name", p.getOrNull(1).orEmpty())
+                .put("songCount", p.getOrNull(2)?.toIntOrNull() ?: 0))
+        }
+        return JSONObject().put("playlists", arr).put("page", page).put("pageSize", pageSize)
+            .put("total", total).put("hasMore", offset + items.size < total)
+    }
+
+    /** 手机端「分类点歌」：按分类（含分类内关键词）分页返回可点歌曲。 */
+    private fun remoteCategorySongsJson(query: Map<String, String>): JSONObject {
+        val playlistId = query["playlistId"].orEmpty().trim()
+        val keyword = query["q"].orEmpty().trim()
+        val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val pageSize = (query["pageSize"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
+        val offset = (page - 1) * pageSize
+        val useMuse = library.muse.isAvailable()
+        val songs: List<Song> = if (playlistId.isEmpty()) emptyList() else runCatching {
+            when {
+                useMuse && keyword.isNotEmpty() ->
+                    library.muse.searchSongsInPlaylist(playlistId, keyword, offset, pageSize + 1)
+                useMuse -> library.muse.songsInPlaylist(playlistId, offset, pageSize + 1)
+                CatalogRegistry.isOpen() && keyword.isNotEmpty() ->
+                    CatalogRegistry.searchSongsInPlaylist(playlistId, keyword, offset, pageSize + 1)
+                CatalogRegistry.isOpen() -> CatalogRegistry.songsInPlaylist(playlistId, offset, pageSize + 1)
+                else -> mutableListOf<Song>()
+            }
+        }.getOrNull() ?: emptyList()
+        val hasMore = songs.size > pageSize
+        val array = JSONArray()
+        songs.take(pageSize).forEach { song ->
+            remoteSongCache[remoteSongId(song)] = song
+            array.put(songJson(song))
+        }
+        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+        return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
+            .put("hasMore", hasMore).put("playlistId", playlistId)
     }
 
     private fun remoteQueueJson(): JSONObject {
@@ -7706,6 +7768,9 @@ class MainActivity : AppCompatActivity() {
     private fun refreshLibrary(after: Runnable?) {
         // 曲库变化后远程搜索结果缓存立即失效，避免还搜到已隐藏/已删除的歌。
         remoteSearchCache.clear()
+        // 电视端浏览/搜索/分类分页缓存也来自旧曲库，切库或下载完成后必须一并清空。
+        synchronized(browsePageCache) { browsePageCache.clear() }
+        synchronized(browseCountCache) { browseCountCache.clear() }
         busy(true, "正在扫描曲库...")
         io.execute(Runnable {
             val locals = library.scanLocal().size

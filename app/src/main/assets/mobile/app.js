@@ -5,7 +5,9 @@ const uiState = {
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: "",
-  catalog: null, catalogWasReady: true, catalogPath: "", enabledCount: 0
+  catalog: null, catalogWasReady: true, catalogPath: "", enabledCount: 0,
+  categoryLoaded: false, categoryPage: 1, categoryBusy: false, categoryQuery: "",
+  categoryId: "", categoryName: "", categorySongsPage: 1, categorySongsBusy: false, categorySongQuery: ""
 };
 
 /** 曲库切换或下载完成后清掉旧结果，避免同关键词搜索命中旧缓存、热歌榜停留在旧曲库。 */
@@ -23,6 +25,17 @@ function invalidateSongResults() {
     hotList.innerHTML = "";
     if ($("#search")?.classList.contains("active")) loadHot(1);
   }
+  // 分类与分类歌曲同样来自曲库：切库/下载完成后回到分类首页重新拉取。
+  uiState.categoryLoaded = false;
+  uiState.categoryPage = 1;
+  uiState.categoryId = "";
+  uiState.categorySongsPage = 1;
+  const grid = $("#categoryGrid");
+  if (grid) grid.innerHTML = "";
+  $("#categoryMore")?.classList.add("hidden");
+  $("#categorySongsView")?.classList.add("hidden");
+  $("#categoryListView")?.classList.remove("hidden");
+  if ($("#category")?.classList.contains("active")) loadCategoryPlaylists(true);
 }
 
 function escapeHtml(value) {
@@ -84,6 +97,7 @@ function openPage(name) {
   $("#" + name)?.classList.add("active");
   if (name === "queue") loadQueue();
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
+  if (name === "category" && !uiState.categoryLoaded) loadCategoryPlaylists(true);
   if (name === "catalog") loadCatalogFiles();
 }
 
@@ -364,6 +378,96 @@ async function search(reset = true) {
   } finally { uiState.busy = false; }
 }
 
+async function loadCategoryPlaylists(reset = true) {
+  const grid = $("#categoryGrid");
+  if (!grid || uiState.categoryBusy) return;
+  if (reset) {
+    uiState.categoryPage = 1;
+    uiState.categoryLoaded = true;
+    grid.innerHTML = '<div class="empty compact">正在加载分类…</div>';
+    $("#categoryMore")?.classList.add("hidden");
+  }
+  uiState.categoryBusy = true;
+  const page = uiState.categoryPage;
+  const query = uiState.categoryQuery;
+  try {
+    const data = await api(`/api/v1/category/playlists?page=${page}&pageSize=30&q=${encodeURIComponent(query)}`);
+    if (reset) grid.innerHTML = "";
+    const rows = (data.playlists || []).filter((item) => item && item.id);
+    rows.forEach((item) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "category-chip";
+      button.dataset.categoryId = item.id;
+      button.dataset.categoryName = item.name || "";
+      button.innerHTML = `<b>${escapeHtml(item.name || "未命名分类")}</b><small>${item.songCount > 0 ? `${item.songCount} 首` : "点击查看"}</small>`;
+      grid.appendChild(button);
+    });
+    if (reset && !rows.length) {
+      grid.innerHTML = catalogEmptyHtml("没有找到分类", "换个关键词，或先到「曲库」页下载曲库", true);
+      grid.querySelector(".empty")?.style.removeProperty("padding");
+    }
+    uiState.categoryPage = page + 1;
+    $("#categoryMore")?.classList.toggle("hidden", !data.hasMore);
+    setText("#categorySummary", data.hasMore ? "点击分类点歌" : "选择分类开始点歌");
+  } catch (error) {
+    if (reset) grid.innerHTML = '<div class="empty compact">分类加载失败，请重试</div>';
+    toast(error.message);
+  } finally {
+    uiState.categoryBusy = false;
+  }
+}
+
+function openCategory(id, name) {
+  if (!id) return;
+  uiState.categoryId = id;
+  uiState.categoryName = name || "分类";
+  uiState.categorySongsPage = 1;
+  uiState.categorySongsBusy = false;
+  uiState.categorySongQuery = "";
+  setText("#categoryTitle", uiState.categoryName);
+  const input = $("#categorySongQuery");
+  if (input) input.value = "";
+  $("#categoryListView")?.classList.add("hidden");
+  $("#categorySongsView")?.classList.remove("hidden");
+  const box = $("#categorySongs");
+  if (box) box.innerHTML = "";
+  $("#categorySongsMore")?.classList.add("hidden");
+  setText("#categorySongsSummary", "正在加载…");
+  loadCategorySongs(true);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function loadCategorySongs(reset = true) {
+  const id = uiState.categoryId;
+  const box = $("#categorySongs");
+  if (!id || !box || uiState.categorySongsBusy) return;
+  if (reset) {
+    uiState.categorySongsPage = 1;
+    box.innerHTML = "";
+    $("#categorySongsMore")?.classList.add("hidden");
+    setText("#categorySongsSummary", "正在加载…");
+  }
+  uiState.categorySongsBusy = true;
+  const page = uiState.categorySongsPage;
+  const query = uiState.categorySongQuery;
+  try {
+    const data = await api(`/api/v1/category/songs?playlistId=${encodeURIComponent(id)}&page=${page}&pageSize=20&q=${encodeURIComponent(query)}`);
+    if (id !== uiState.categoryId) return;
+    const rows = (data.songs || []).map((song, index) => songRow(song, false, false, (page - 1) * 20 + index)).join("");
+    if (rows) box.insertAdjacentHTML("beforeend", rows);
+    else if (reset) box.innerHTML = catalogEmptyHtml("该分类暂无歌曲", "换个分类或关键词试试", true);
+    setText("#categorySongsSummary", `第 ${page} 页${data.hasMore ? " · 还有更多" : ""}`);
+    uiState.categorySongsPage = page + 1;
+    $("#categorySongsMore")?.classList.toggle("hidden", !data.hasMore);
+  } catch (error) {
+    toast(error.message);
+    if (reset) setText("#categorySongsSummary", "加载失败，请重试");
+  } finally {
+    uiState.categorySongsBusy = false;
+  }
+}
+
 async function loadHot(page) {
   if (uiState.hotBusy || page < 1) return;
   uiState.hotBusy = true;
@@ -404,6 +508,7 @@ document.addEventListener("click", async (event) => {
   const button = event.target.closest("button");
   if (!button) return;
   if (button.dataset.page) openPage(button.dataset.page);
+  else if (button.dataset.categoryId) openCategory(button.dataset.categoryId, button.dataset.categoryName || "");
   else if (button.dataset.catalogAction) {
     const action = button.dataset.catalogAction;
     if (action !== "cancel") button.disabled = true;
@@ -464,6 +569,28 @@ document.addEventListener("click", async (event) => {
 });
 
 $("#searchForm").addEventListener("submit", (event) => { event.preventDefault(); search(); });
+$("#categoryMore")?.addEventListener("click", () => loadCategoryPlaylists(false));
+$("#categorySearchBtn")?.addEventListener("click", () => {
+  uiState.categoryQuery = ($("#categoryQuery")?.value || "").trim();
+  loadCategoryPlaylists(true);
+});
+$("#categoryQuery")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  uiState.categoryQuery = ($("#categoryQuery")?.value || "").trim();
+  loadCategoryPlaylists(true);
+});
+$("#categoryBack")?.addEventListener("click", () => {
+  uiState.categoryId = "";
+  $("#categorySongsView")?.classList.add("hidden");
+  $("#categoryListView")?.classList.remove("hidden");
+});
+$("#categorySongsMore")?.addEventListener("click", () => loadCategorySongs(false));
+$("#categorySongSearchForm")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  uiState.categorySongQuery = ($("#categorySongQuery")?.value || "").trim();
+  loadCategorySongs(true);
+});
 $("#more").addEventListener("click", () => search(false));
 $("#hotPrev").addEventListener("click", () => loadHot(uiState.hotPage - 1));
 $("#hotNext").addEventListener("click", () => loadHot(uiState.hotPage + 1));

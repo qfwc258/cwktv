@@ -427,16 +427,27 @@ class LocalCatalogDb(private val initialPath: String = "") {
         }
     }
 
+    /**
+     * 歌曲检索可匹配的列：歌名列 + 若曲库自带拼音/首字母/全拼列则一并检索。
+     * 之前仅按歌名 GLOB 前缀匹配，英文歌名中间单词、带拼音列的曲库都搜不到。
+     */
+    private fun nameColumns(): List<String> {
+        val out = LinkedHashSet<String>()
+        listOf(
+            "name", "title", "song_name",
+            "name_cap", "name_full", "name_trim",
+            "pinyin", "pinyin_full", "spell", "spell_full",
+            "initials", "initial", "jp", "py", "abbr",
+        ).forEach { key -> cols[key]?.let { out.add(it) } }
+        if (out.isEmpty()) out.add("name")
+        return out.toList()
+    }
+
     private fun nameCondition(keyword: String, args: MutableList<String>): String {
-        val cName = col("name", "title", "song_name") ?: "name"
-        val latin = keyword.all { it.code < 128 }
-        return if (latin) {
-            args.add(keyword.uppercase(Locale.ROOT).replace("[", "[[]") + "*")
-            "$cName GLOB ?"
-        } else {
-            args.add("%$keyword%")
-            "$cName LIKE ?"
-        }
+        val columns = nameColumns()
+        val pattern = "%$keyword%"
+        columns.forEach { args.add(pattern) }
+        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
     }
 
     private fun singerCondition(keyword: String, args: MutableList<String>): String {
@@ -456,6 +467,21 @@ class LocalCatalogDb(private val initialPath: String = "") {
             repeat(ids.size) { args.add(ids[it]) }
             "$cLang IN (${ids.joinToString(",") { "?" }})"
         }
+    }
+
+    /** 多聚分类筛选：song_category → song_type.category_id 映射到歌曲 type_id。 */
+    private fun categoryCondition(cat: String, args: MutableList<String>): String {
+        val cType = col("type_id", "type", "category") ?: return ""
+        val ids = synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            categoryTypeIds[cat].orEmpty().toList()
+        }
+        if (ids.isNotEmpty()) {
+            ids.forEach { args.add(it) }
+            return "$cType IN (${ids.joinToString(",") { "?" }})"
+        }
+        args.add("%$cat%")
+        return "$cType LIKE ?"
     }
 
     private fun pageArgs(limit: Int, offset: Int) = arrayOf(limit.toString(), offset.toString())
@@ -696,8 +722,14 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     fun playlistSongCount(playlistId: String): Int = when {
         playlistId.startsWith("duoju_lang:") -> countByLanguage(playlistId.removePrefix("duoju_lang:"))
-        playlistId.startsWith("duoju_cat:") -> songCount()
-        else -> songCount()
+        playlistId.startsWith("duoju_cat:") -> {
+            val args = ArrayList<String>()
+            val cond = categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            if (cond.isEmpty()) 0 else count(cond, args.toTypedArray())
+        }
+        playlistId.isEmpty() || playlistId == "duoju_hot" || playlistId == "duoju_new" -> songCount()
+        // 其它为官方曲库的歌单 ID：本库不参与，不能回退成全部/热门歌曲污染合并结果。
+        else -> 0
     }
 
     fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
@@ -715,29 +747,47 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> = when {
         playlistId.startsWith("duoju_lang:") ->
             songsByLanguage(playlistId.removePrefix("duoju_lang:"), offset, limit)
+        playlistId.startsWith("duoju_cat:") -> {
+            val args = ArrayList<String>()
+            val cond = categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            if (cond.isEmpty()) mutableListOf() else query(cond, args.toTypedArray(), orderByHot(), limit, offset)
+        }
         playlistId == "duoju_new" -> query(order = "rowid DESC", limit = limit, offset = offset)
-        else -> hotSongs(offset, limit)
+        playlistId.isEmpty() || playlistId == "duoju_hot" -> hotSongs(offset, limit)
+        else -> mutableListOf()
     }
 
+    private fun knownVirtualPlaylist(playlistId: String): Boolean =
+        playlistId.isEmpty() || playlistId == "duoju_hot" || playlistId == "duoju_new" ||
+            playlistId.startsWith("duoju_lang:") || playlistId.startsWith("duoju_cat:")
+
     fun searchSongsInPlaylist(playlistId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> {
+        if (!knownVirtualPlaylist(playlistId)) return mutableListOf()
         val q = keyword?.trim().orEmpty()
         if (q.isEmpty()) return songsInPlaylist(playlistId, offset, limit)
         val args = ArrayList<String>()
         val cond = nameCondition(q, args)
-        val langCond = if (playlistId.startsWith("duoju_lang:"))
-            languageCondition(playlistId.removePrefix("duoju_lang:"), args) else ""
-        val where = listOf(cond, langCond).filter(String::isNotEmpty).joinToString(" AND ")
+        val scopeCond = when {
+            playlistId.startsWith("duoju_lang:") -> languageCondition(playlistId.removePrefix("duoju_lang:"), args)
+            playlistId.startsWith("duoju_cat:") -> categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            else -> ""
+        }
+        val where = listOf(cond, scopeCond).filter(String::isNotEmpty).joinToString(" AND ")
         return query(where, args.toTypedArray(), orderByHot(), limit, offset)
     }
 
     fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int {
+        if (!knownVirtualPlaylist(playlistId)) return 0
         val q = keyword?.trim().orEmpty()
         if (q.isEmpty()) return playlistSongCount(playlistId)
         val args = ArrayList<String>()
         val cond = nameCondition(q, args)
-        val langCond = if (playlistId.startsWith("duoju_lang:"))
-            languageCondition(playlistId.removePrefix("duoju_lang:"), args) else ""
-        val where = listOf(cond, langCond).filter(String::isNotEmpty).joinToString(" AND ")
+        val scopeCond = when {
+            playlistId.startsWith("duoju_lang:") -> languageCondition(playlistId.removePrefix("duoju_lang:"), args)
+            playlistId.startsWith("duoju_cat:") -> categoryCondition(playlistId.removePrefix("duoju_cat:"), args)
+            else -> ""
+        }
+        val where = listOf(cond, scopeCond).filter(String::isNotEmpty).joinToString(" AND ")
         return count(where, args.toTypedArray())
     }
 

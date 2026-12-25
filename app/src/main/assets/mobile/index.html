@@ -80,6 +80,22 @@
         </div>
       </section>
 
+      <section id="category" class="page">
+        <div class="page-heading"><div><p>SONG CATEGORY</p><h2>分类点歌</h2></div><span id="categorySummary">按分类找歌</span></div>
+        <div id="categoryListView">
+          <div class="search-box category-search"><input id="categoryQuery" autocomplete="off" placeholder="搜索分类名称（如 粤语 / 流行）"><button id="categorySearchBtn" type="button">搜索</button></div>
+          <div id="categoryGrid" class="category-grid"></div>
+          <button id="categoryMore" type="button" class="more hidden">加载更多分类</button>
+        </div>
+        <div id="categorySongsView" class="hidden">
+          <button id="categoryBack" type="button" class="category-back">‹ 返回分类</button>
+          <div class="block-title"><h3 id="categoryTitle"></h3><span id="categorySongsSummary"></span></div>
+          <form id="categorySongSearchForm" class="search-box category-search"><input id="categorySongQuery" autocomplete="off" placeholder="在本分类中搜索歌名"><button type="submit">搜索</button></form>
+          <div id="categorySongs" class="list"></div>
+          <button id="categorySongsMore" type="button" class="more hidden">加载更多歌曲</button>
+        </div>
+      </section>
+
       <section id="queue" class="page">
         <div class="page-heading queue-heading"><div><p>PLAY QUEUE</p><h2>已点歌单</h2></div><span id="queueCount">0 首</span></div>
         <div class="queue-tip"><span>i</span>置顶歌曲将排在当前歌曲之后</div><div id="queueList" class="list"></div>
@@ -107,7 +123,7 @@
       </section>
     </main>
 
-    <nav><button data-page="remote" class="active"><i class="nav-remote"></i><span>遥控</span></button><button data-page="search"><i class="nav-search"></i><span>搜歌</span></button><button data-page="queue"><i class="nav-queue"></i><span>已点</span><b id="navCount" class="hidden">0</b></button><button data-page="catalog"><i class="nav-catalog"></i><span>曲库</span></button></nav>
+    <nav><button data-page="remote" class="active"><i class="nav-remote"></i><span>遥控</span></button><button data-page="search"><i class="nav-search"></i><span>搜歌</span></button><button data-page="category"><i class="nav-category"></i><span>分类</span></button><button data-page="queue"><i class="nav-queue"></i><span>已点</span><b id="navCount" class="hidden">0</b></button><button data-page="catalog"><i class="nav-catalog"></i><span>曲库</span></button></nav>
   </div>
   <div id="toast"></div>
   <script src="/mobile/app.js"></script>

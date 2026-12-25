@@ -32,8 +32,15 @@ object CatalogRegistry {
     private const val OFFICIAL_PATH = "official://muse"
     private const val OFFICIAL_NAME = "官方 Muse 曲库"
     private const val MAX_QUERY_CACHE = 8
-    /** 单库单次合并读取上限，防止超大曲库一次性载入导致内存溢出。 */
-    private const val MAX_MERGE_ROWS = 120_000
+    /**
+     * 单库单次合并读取上限。
+     *
+     * 之前为 120000：一次搜索/热歌会把每个启用库的十余万首 Song 全部载入并缓存，
+     * 多库并用时 2×12 万对象常驻（LRU 还保留 8 条），电视盒子堆内存直接 OOM 闪退。
+     * 收敛到 2000 首：常规检索/排行翻页（客户端 20/页、电视 6~60/页）足够，
+     * 单次合并峰值与缓存占用降到原来的 1/60 以内。
+     */
+    private const val MAX_MERGE_ROWS = 2_000
 
     data class CatalogItem(
         val path: String,

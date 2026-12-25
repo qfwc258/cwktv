@@ -3992,7 +3992,7 @@ class MainActivity : AppCompatActivity() {
             onToggle = { path, enabled -> toggleCatalog(path, enabled) },
             onAdd = { showCatalogFilePicker(duojuBrowseDir) },
             onSafPick = { openSafCatalog() },
-            onRemove = { path -> removeCatalog(path) },
+            onDelete = { path -> confirmDeleteCatalog(path) },
             onScanList = { showCatalogScanList() },
             onDownloadMuse = { startMuseDbDownload() },
             onDownloadDuoju = { confirmDuojuDbDownload() },
@@ -4024,18 +4024,42 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun removeCatalog(path: String) {
+    /** 删除曲库前二次确认，防止遥控/手机误删几百 MB 的曲库文件。 */
+    private fun confirmDeleteCatalog(path: String) {
+        val item = CatalogRegistry.catalogs().firstOrNull { it.path == path }
+        val size = runCatching {
+            if (path == "official://muse") CatalogRegistry.officialDbFile().length()
+            else File(path).length()
+        }.getOrDefault(0L)
+        val message = "确定删除曲库「${item?.name ?: File(path).name}」吗？\n" +
+            "将同时删除磁盘文件（约 ${size / 1048576}MB），释放空间且不可恢复，之后可重新下载或添加。\n${path}"
+        AlertDialog.Builder(this)
+            .setTitle("删除曲库文件")
+            .setMessage(message)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ -> deleteCatalog(path) }
+            .create().showForTv(DialogInterface.BUTTON_POSITIVE)
+    }
+
+    /** 真正删除曲库磁盘文件（含启用记录与历史记录），释放存储空间。 */
+    private fun deleteCatalog(path: String) {
         if (!beginCatalogSwitch()) { toast("曲库操作进行中，请稍候"); return }
-        busy(true, "正在移除曲库...")
+        busy(true, "正在删除曲库文件...")
         io.execute {
-            val result = runCatching { CatalogRegistry.removeCatalog(path) }
+            val result = runCatching { CatalogRegistry.deleteCatalog(path) }
             val count = CatalogRegistry.songCount()
             main.post {
                 busy(false, "")
                 refreshLibrary(Runnable {
                     endCatalogSwitch()
-                    onCatalogReady(count, if (result.isSuccess) "已移除曲库（磁盘文件保留）" else "移除失败：${result.exceptionOrNull()?.message}")
-                    showCatalogManager()
+                    val message = result.fold(
+                        onSuccess = { it },
+                        onFailure = { "删除失败：${it.message}" },
+                    )
+                    onCatalogReady(count, message)
+                    if (result.isSuccess && CatalogRegistry.catalogs().any { it.kind == "local" }) {
+                        showCatalogManager()
+                    }
                 })
             }
         }
@@ -4139,7 +4163,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("下载曲库")
-            .setMessage("从官方接口下载最新多聚曲库？\n约 110MB，支持断点续传。\n下载完成后自动停用同来源旧版（保留文件可随时重新启用），不影响其他来源的曲库。")
+            .setMessage("从官方接口下载最新多聚曲库？\n约 110MB，支持断点续传。\n相同版本或相同内容已存在时直接启用、不重复下载；下载完成后自动停用同来源旧版，可在曲库管理中删除文件释放空间。")
             .setPositiveButton("下载") { _, _ -> startDuojuDbDownload() }
             .setNegativeButton("取消", null)
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
@@ -5059,6 +5083,7 @@ class MainActivity : AppCompatActivity() {
                 method == "POST" && path == "/api/v1/catalog/rescan" -> remoteCatalogRescan()
                 method == "GET" && path == "/api/v1/catalog/files" -> remoteCatalogFiles()
                 method == "POST" && path == "/api/v1/catalog/select" -> remoteCatalogSelect(JSONObject(body))
+                method == "POST" && path == "/api/v1/catalog/delete" -> remoteCatalogDelete(JSONObject(body))
                 method == "POST" && path == "/api/v1/catalog/cancel" -> {
                     CatalogRegistry.cancelDownload()
                     remoteOk(JSONObject().put("started", true))
@@ -5183,7 +5208,8 @@ class MainActivity : AppCompatActivity() {
         val requested = json.optString("path", "").trim()
         if (requested.isEmpty()) return remoteError(400, "BAD_REQUEST", "缺少曲库路径")
         val enable = if (json.has("enabled")) json.optBoolean("enabled", true) else true
-        val canonical = runCatching { File(requested).canonicalPath }.getOrDefault(requested)
+        val canonical = if (requested == "official://muse") requested
+        else runCatching { File(requested).canonicalPath }.getOrDefault(requested)
         val known = CatalogRegistry.catalogs().any { it.path == canonical }
         val allowed = known || runCatching { LocalCatalogDb.scanCandidates().map { it.absolutePath } }
             .getOrDefault(emptyList()).toSet().contains(requested) ||
@@ -5210,6 +5236,19 @@ class MainActivity : AppCompatActivity() {
         }
         return remoteOk(JSONObject().put("started", started).put("source", source)
             .put("message", if (started) "已开始在电视端下载曲库" else "曲库操作进行中，请稍候"))
+    }
+
+    /** 手机端删除曲库文件（真正释放磁盘空间，同时清理启用与历史记录）。 */
+    private fun remoteCatalogDelete(json: JSONObject): LocalRemoteServer.ApiResponse {
+        val requested = json.optString("path", "").trim()
+        if (requested.isEmpty()) return remoteError(400, "BAD_REQUEST", "缺少曲库路径")
+        val canonical = if (requested == "official://muse") requested
+        else runCatching { File(requested).canonicalPath }.getOrDefault(requested)
+        val known = CatalogRegistry.catalogs().any { it.path == canonical }
+        if (!known) return remoteError(404, "NOT_FOUND", "曲库不在列表中")
+        val started = runCatalogStartOnMain { deleteCatalog(canonical); true }
+        return remoteOk(JSONObject().put("started", started)
+            .put("message", if (started) "已开始删除曲库文件" else "曲库操作进行中，请稍候"))
     }
 
     /** 手机端触发重新扫描曲库文件。 */

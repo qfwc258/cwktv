@@ -113,6 +113,12 @@ object CatalogRegistry {
 
     private fun fileSig(file: File): String = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
 
+    /** 条目对应的磁盘文件；官方库指向默认库文件，本地库指向自身路径。 */
+    private fun entryFile(e: Entry): File? = when (e.kind) {
+        "official" -> officialDbFile().takeIf { it.isFile }
+        else -> File(e.path).takeIf { it.isFile }
+    }
+
     // ────────────────────── 持久化与启用管理 ──────────────────────
 
     private fun loadEntries(): List<Entry> {
@@ -232,14 +238,19 @@ object CatalogRegistry {
     fun rescan(): String = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         val known = entries.map { it.path }.toSet()
+        // 按内容指纹去重：同一份曲库被复制到多个目录时，重扫只保留一个条目。
+        val knownFps = entries.mapNotNull { e ->
+            entryFile(e)?.let { runCatching { LocalCatalogDb.contentFingerprint(it) }.getOrNull() }
+        }.toMutableSet()
         val added = ArrayList<Entry>()
         for (f in LocalCatalogDb.scanCandidates()) {
             val p = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
             if (p in known || added.any { it.path == p }) continue
-            if (LocalCatalogDb.validateDb(f) > 0) {
-                added.add(Entry(p, f.name, "local", true, "rescan"))
-                LocalCatalogDb.recordHistory(f, "rescan")
-            }
+            if (LocalCatalogDb.validateDb(f) <= 0) continue
+            val fp = runCatching { LocalCatalogDb.contentFingerprint(f) }.getOrNull()
+            if (fp != null && !knownFps.add(fp)) continue
+            added.add(Entry(p, f.name, "local", true, "rescan"))
+            LocalCatalogDb.recordHistory(f, "rescan")
         }
         if (added.isNotEmpty()) saveEntries(entries + added)
         activateAll(force = true)
@@ -267,6 +278,19 @@ object CatalogRegistry {
         if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表数据）：${file.name}")
         if (entries.isEmpty()) entries = loadEntries()
         val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        // 内容指纹去重：同内容曲库（重复下载、改名或换目录）不再新增第二条，直接启用已有条目。
+        val fp = runCatching { LocalCatalogDb.contentFingerprint(file) }.getOrNull()
+        val same = if (fp == null) null else entries.firstOrNull { e ->
+            e.path != canonical && entryFile(e)?.let { other ->
+                other.length() == file.length() &&
+                    runCatching { LocalCatalogDb.contentFingerprint(other) }.getOrNull() == fp
+            } == true
+        }
+        if (same != null) {
+            saveEntries(entries.map { if (it.path == same.path) it.copy(enabled = true) else it })
+            activateAll()
+            return@withWrite "已存在相同曲库「${same.name}」，已直接启用（未重复添加）"
+        }
         var list = entries
         if (replaceSameSource && source == "download") {
             list = list.map { if (it.source == "download" && it.path != canonical) it.copy(enabled = false) else it }
@@ -307,6 +331,41 @@ object CatalogRegistry {
         if (entries.isEmpty()) entries = loadEntries()
         saveEntries(entries.filterNot { it.path == path && it.kind == "local" })
         activateAll()
+    }
+
+    /**
+     * 删除曲库文件并释放磁盘空间，同时清理启用记录与历史记录。
+     * 官方 Muse 条目本身保留（删掉其磁盘文件后可重新下载），本地条目则整条移除。
+     * 删除前先关闭对应 SQLite 句柄，避免 Android 上文件被占用导致删除失败。
+     */
+    fun deleteCatalog(path: String): String = withWrite {
+        if (entries.isEmpty()) entries = loadEntries()
+        val entry = entries.firstOrNull { it.path == path }
+            ?: throw IOException("曲库不在列表中：$path")
+        val file = if (entry.kind == "official") officialDbFile() else File(entry.path)
+        if (entry.kind == "official") {
+            official?.close()
+            official = null
+            officialSig = ""
+        } else {
+            locals.remove(entry.path)?.close()
+            localSigs.remove(entry.path)
+        }
+        if (file.isFile && !file.delete()) {
+            throw IOException("无法删除文件：${file.name}（可能被占用）")
+        }
+        file.parentFile?.let { parent ->
+            for (suffix in arrayOf(".download", ".gz.download", ".backup")) {
+                runCatching { File(parent, "${file.name}$suffix").delete() }
+            }
+        }
+        if (entry.kind != "official") {
+            saveEntries(entries.filterNot { it.path == path })
+            LocalCatalogDb.removeHistory(file.absolutePath)
+        }
+        cacheEpoch++
+        activateAll()
+        "已删除 ${file.name}"
     }
 
     /** 重置为仅官方 Muse 曲库（保留历史记录，不删除磁盘文件）。 */
@@ -948,6 +1007,12 @@ object CatalogRegistry {
         val mark = File(dir, "song.db.part.meta")
         val dest = File(dir, "song_${ver.replace(Regex("[^A-Za-z0-9._-]"), "_")}.db")
         downloadCanceled.set(false)
+        // 同版本已下载落盘：直接启用，不再重复下载几百 MB。
+        if (dest.isFile && LocalCatalogDb.validateDb(dest) > 0) {
+            runCatching { part.delete(); mark.delete() }
+            val summary = addCatalog(dest.absolutePath, "download", replaceSameSource = true)
+            return "v$ver · $summary（未重复下载）"
+        }
         val signature = "$ver|$url"
         var have = 0L
         if (part.isFile) {
@@ -989,6 +1054,13 @@ object CatalogRegistry {
         if (count <= 0) {
             part.delete(); mark.delete()
             throw IOException("下载文件不是可识别的歌曲库")
+        }
+        // 内容与托管目录里已有库完全相同（同库不同版本名）：直接复用已有文件，不落第二份。
+        LocalCatalogDb.findSameContent(dir, part)?.let { same ->
+            part.delete(); mark.delete()
+            val summary = addCatalog(same.absolutePath, "download", replaceSameSource = true)
+            Log.i(TAG, "downloadDuojuDb dedup: v$ver -> ${same.name}")
+            return "v$ver · $summary（未重复下载）"
         }
         // 下载的新版本作为独立曲库落盘，并停用同来源旧版（保留文件，可随时重新启用）。
         val finalDest = if (dest.isFile && LocalCatalogDb.validateDb(dest) == count) {

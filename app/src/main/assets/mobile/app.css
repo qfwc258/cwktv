@@ -50,8 +50,12 @@ nav button.active:before{content:"";position:absolute;top:0;left:50%;transform:t
 .catalog-hint{margin:16px 4px 0;color:#9f8eb0;font-size:11px;line-height:1.6}
 .catalog-picker{margin-top:20px}
 .catalog-files{display:flex;flex-direction:column;gap:8px}
-.catalog-file{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border-radius:13px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);text-align:left}
+.catalog-file{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;border-radius:13px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);text-align:left}
 .catalog-file.active{background:rgba(255,213,106,.12);border-color:rgba(255,213,106,.55)}
+.catalog-file .catalog-pick{flex:1;display:flex;align-items:center;gap:10px;min-width:0;border:0;background:transparent;padding:2px 0;color:inherit;text-align:left;cursor:pointer}
+.catalog-file .catalog-del{flex:0 0 auto;border:1px solid rgba(255,140,140,.45);background:rgba(255,110,110,.14);color:#ffb3b3;border-radius:9px;padding:6px 9px;font-size:11px;cursor:pointer}
+.catalog-file .catalog-del:active{background:rgba(255,110,110,.3)}
+.catalog-file .catalog-del:disabled{opacity:.45}
 .catalog-file .file-mark{width:26px;height:26px;border-radius:9px;display:grid;place-items:center;background:rgba(255,213,106,.2);color:var(--gold);font-size:14px;flex:0 0 auto}
 .catalog-file .file-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .catalog-file .file-info b{font-size:13px;color:#f6eefb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -210,7 +210,7 @@ async function loadCatalogFiles() {
     const data = await api("/api/v1/catalog/files");
     const files = data.files || [];
     box.innerHTML = files.length
-      ? files.map((f) => `<button type="button" class="catalog-file${f.enabled ? " active" : ""}" data-catalog-path="${encodeURIComponent(f.path)}" data-enabled="${f.enabled ? "true" : "false"}"><span class="file-mark">${f.enabled ? "☑" : "☐"}</span><span class="file-info"><b>${escapeHtml(f.name)}${f.songCount ? ` (${f.songCount} 首)` : ""}</b><small>${escapeHtml(f.path)}</small></span><span class="file-size">${f.added ? (f.enabled ? "已启用" : "已停用") : "点击添加"}</span></button>`).join("")
+      ? files.map((f) => `<div class="catalog-file${f.enabled ? " active" : ""}"><button type="button" class="catalog-pick" data-catalog-path="${encodeURIComponent(f.path)}" data-enabled="${f.enabled ? "true" : "false"}"><span class="file-mark">${f.enabled ? "☑" : "☐"}</span><span class="file-info"><b>${escapeHtml(f.name)}${f.songCount ? ` (${f.songCount} 首)` : ""}</b><small>${escapeHtml(f.path)}</small></span><span class="file-size">${f.added ? (f.enabled ? "已启用" : "已停用") : "点击添加"}</span></button>${f.added ? `<button type="button" class="catalog-del" data-catalog-delete="${encodeURIComponent(f.path)}">删除</button>` : ""}</div>`).join("")
       : '<div class="empty compact">未扫描到曲库文件，可在电视端「选择曲库文件」手动添加</div>';
   } catch (error) {
     box.innerHTML = '<div class="empty compact">读取曲库列表失败</div>';
@@ -522,6 +522,17 @@ document.addEventListener("click", async (event) => {
           : (action === "cancel" ? "已请求取消下载" : "已开始在电视端下载曲库"))
         : (data.message || "曲库操作进行中"));
       if (action === "rescan") setTimeout(loadCatalogFiles, 1500);
+      refresh();
+    } catch (error) { button.disabled = false; toast(error.message); }
+  }
+  else if (button.dataset.catalogDelete) {
+    const selected = decodeURIComponent(button.dataset.catalogDelete);
+    if (!window.confirm("确定删除这个曲库文件吗？\n将同时删除磁盘文件、释放空间且不可恢复，之后可重新下载或添加。\n" + selected)) return;
+    try {
+      button.disabled = true;
+      const data = await api("/api/v1/catalog/delete", { method: "POST", body: JSON.stringify({ path: selected }) });
+      toast(data.started ? "已开始删除曲库文件" : (data.message || "曲库操作进行中"));
+      setTimeout(loadCatalogFiles, 1500);
       refresh();
     } catch (error) { button.disabled = false; toast(error.message); }
   }

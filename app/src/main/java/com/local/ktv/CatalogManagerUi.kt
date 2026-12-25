@@ -95,7 +95,7 @@ object CatalogManagerUi {
         onToggle: (String, Boolean) -> Unit,
         onAdd: () -> Unit,
         onSafPick: () -> Unit,
-        onRemove: (String) -> Unit,
+        onDelete: (String) -> Unit,
         onScanList: () -> Unit,
         onDownloadMuse: () -> Unit,
         onDownloadDuoju: () -> Unit,
@@ -164,9 +164,9 @@ object CatalogManagerUi {
                         )
                         if (item.kind == "local") {
                             row.addView(
-                                action(context, "移除", color = RED) {
+                                action(context, "删除文件", color = RED) {
                                     dialogRef?.dismiss()
-                                    onRemove(item.path)
+                                    onDelete(item.path)
                                 },
                                 LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(context, 8) },
                             )

@@ -13,6 +13,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -977,6 +978,65 @@ class LocalCatalogDb(private val initialPath: String = "") {
     /** 内部统一存放导入/下载得到的曲库文件。 */
     val managedDir: File get() = File(AppPaths.databaseDir, "duoju")
 
+    /** 内容指纹缓存：路径|大小|修改时间 -> 指纹，避免同一次扫描反复读文件。 */
+    private val FINGERPRINT_CACHE = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 曲库内容指纹：文件大小 + 头/尾各 1MB 字节的 MD5。
+     * 同一份曲库即使复制到不同路径、改成不同文件名，指纹也完全一致；
+     * 相比整库 MD5（1GB 需数十秒），只采样 2MB，毫秒级完成，适合下载/导入前去重。
+     */
+    fun contentFingerprint(file: File): String {
+        val len = file.length()
+        val cacheKey = "${file.absolutePath}|$len|${file.lastModified()}"
+        FINGERPRINT_CACHE[cacheKey]?.let { return it }
+        val digest = MessageDigest.getInstance("MD5")
+        digest.update(len.toString().toByteArray(StandardCharsets.UTF_8))
+        val sample = ByteArray(1024 * 1024)
+        RandomAccessFile(file, "r").use { raf ->
+            val head = raf.read(sample)
+            if (head > 0) digest.update(sample, 0, head)
+            if (len > sample.size * 2L) {
+                raf.seek(len - sample.size)
+                val tail = raf.read(sample)
+                if (tail > 0) digest.update(sample, 0, tail)
+            }
+        }
+        val fp = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+        if (FINGERPRINT_CACHE.size > 128) FINGERPRINT_CACHE.clear()
+        FINGERPRINT_CACHE[cacheKey] = fp
+        return fp
+    }
+
+    /** 在目录中查找与 [file] 内容完全相同的已有曲库（用于导入/下载去重）。 */
+    fun findSameContent(dir: File, file: File): File? {
+        val fp = runCatching { contentFingerprint(file) }.getOrNull() ?: return null
+        val list = runCatching { dir.listFiles() }.getOrNull() ?: return null
+        for (candidate in list) {
+            if (!candidate.isFile || !isDbFile(candidate)) continue
+            if (candidate.absolutePath == file.absolutePath) continue
+            if (candidate.length() != file.length()) continue
+            if (runCatching { contentFingerprint(candidate) }.getOrNull() == fp) return candidate
+        }
+        return null
+    }
+
+    /** 从历史记录中移除已删除的曲库路径。 */
+    fun removeHistory(path: String) {
+        runCatching {
+            val arr = JSONArray(prefs().getString(KEY_HISTORY, "[]").orEmpty().ifBlank { "[]" })
+            val cleaned = JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("path", "") == path) continue
+                cleaned.put(item)
+            }
+            val editor = prefs().edit().putString(KEY_HISTORY, cleaned.toString())
+            if (prefs().getString(KEY_PATH, "") == path) editor.remove(KEY_PATH).remove(KEY_NAME)
+            editor.apply()
+        }
+    }
+
     private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
         ?: throw IllegalStateException("应用尚未初始化")
 
@@ -992,6 +1052,10 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val count = validateDb(src)
         if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表数据）：${src.name}")
         managedDir.mkdirs()
+        // 已在托管目录里的库直接复用，不再复制出一份副本。
+        if (src.parentFile?.absolutePath == managedDir.absolutePath) return src.absolutePath
+        // 内容指纹去重：同一份库从不同路径重复导入时，直接复用已有副本，避免占双份空间。
+        findSameContent(managedDir, src)?.let { return it.absolutePath }
         val safeName = src.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)
         val digest = runCatching {
             MessageDigest.getInstance("MD5").digest(src.absolutePath.toByteArray(StandardCharsets.UTF_8))

@@ -600,16 +600,28 @@ class MainActivity : AppCompatActivity() {
         Eac19WindowGuard.onBlocked = {
             main.post {
                 if (isFinishing || isDestroyed) return@post
-                AlertDialog.Builder(this)
+                val hasLocal = runCatching { CatalogRegistry.hasEnabledLocal() }.getOrDefault(false)
+                val msg = buildString {
+                    append("官方歌曲源在当前网络(公网 IP)下暂时无法获取播放地址(风控/试用窗口)。\n\n")
+                    append("可重启光猫/路由器换公网 IP 恢复；也可直接使用本地曲库点歌，不受官方源影响。\n\n")
+                    append("已缓存的歌曲不受影响。")
+                    if (hasLocal) append("\n\n已检测到本地曲库，点「切到本地曲库」即可继续点歌。")
+                    else append("\n\n尚无本地曲库，可点「下载本地曲库」离线备用。")
+                }
+                val dialog = AlertDialog.Builder(this)
                     .setTitle("歌曲源临时受限")
-                    .setMessage(
-                        "歌曲源在当前网络(公网 IP)下暂时无法获取新歌播放地址(风控/试用窗口)。\n\n" +
-                            "解决办法：重启光猫/路由器重新拨号更换公网 IP，恢复后即可继续点歌。\n\n" +
-                            "已缓存的歌曲不受影响，可正常播放。",
-                    )
+                    .setMessage(msg)
                     .setPositiveButton("知道了", null)
-                    .create()
-                    .showForTv(DialogInterface.BUTTON_POSITIVE)
+                if (hasLocal) {
+                    dialog.setNeutralButton("切到本地曲库") { _, _ ->
+                        if (runCatching { CatalogRegistry.switchToLocalOnly() }.getOrDefault(false)) {
+                            reloadDuojuCatalog(Runnable { toast("已切换到本地曲库") })
+                        }
+                    }
+                } else {
+                    dialog.setNeutralButton("下载本地曲库") { _, _ -> confirmDuojuDbDownload() }
+                }
+                dialog.create().showForTv(DialogInterface.BUTTON_POSITIVE)
             }
         }
         // 初始化新布局的 UI 组件

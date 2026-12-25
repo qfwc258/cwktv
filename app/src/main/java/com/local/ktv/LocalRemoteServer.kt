@@ -186,6 +186,12 @@ class LocalRemoteServer(private val context: Context) {
                         KtvCrashGuard.lastCrashText().ifBlank { "暂无崩溃记录" },
                         "text/plain; charset=utf-8",
                     )
+                    // 点歌取址 / 下载诊断页：手机浏览器直接访问 http://<电视IP>:<端口>/api/v1/diag
+                    path == "/api/v1/diag" -> ApiResponse(
+                        200,
+                        SongDiagLog.htmlReport(),
+                        "text/html; charset=utf-8",
+                    )
                     path.startsWith("/api/v1/") -> callback?.handle(method, path, query, body)
                         ?: ApiResponse(503, error("NOT_READY", "服务尚未准备完成"))
                     else -> ApiResponse(404, error("NOT_FOUND", "接口不存在"))

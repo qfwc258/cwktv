@@ -90,6 +90,7 @@ class KtvJsBridge(context: Context) {
 
     private var loadedFromCache = false
     private var assetRetryAttempted = false
+    @Volatile private var jsUpdateNote: String = "未尝试"
 
     /** 最近一次点歌实际命中的歌曲源 host(由 JS reportSongResult 更新, 供远程日志)。 */
     @Volatile
@@ -204,6 +205,14 @@ class KtvJsBridge(context: Context) {
         MiliLog.error("JS-BRIDGE 判定本机 WebView 不可用（$reason），后续点歌直接走原生取址通道")
     }
 
+    /** 诊断页用的桥不可用原因与风格摘要。 */
+    fun diagnosticState(): String =
+        if (unavailable) unavailableReason.ifEmpty { "已判定不可用" } else "正常"
+
+    /** 最近一次热更新结果，供诊断页判断 JS 配置是否停留在旧版。 */
+    fun jsSourceState(): String =
+        "JS 来源=${if (loadedFromCache) "缓存" else "内置 assets"}；热更新=${jsUpdateNote}"
+
     /**
      * 供**原生兜底取址解析器**（[SongUrlResolver]）复用的「干净请求」通道。
      *
@@ -312,7 +321,9 @@ class KtvJsBridge(context: Context) {
         runCatching {
             file.isFile && file.length() in 1_001..500_000 &&
                 file.readText(Charsets.UTF_8).let {
-                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9")
+                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9") &&
+                        // 旧缓存只含单一失效源 zk.ktv1.top:6677，判为过期以启用内置多源 JS。
+                        it.contains("w.w345.my:66")
                 }
         }.getOrDefault(false)
 
@@ -322,8 +333,10 @@ class KtvJsBridge(context: Context) {
             val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
             try {
                 val connection = (URL(REMOTE_JS_URL).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
+                    // 短超时：Gitea 热更新源不可达时(实测超时)不长时间占用后台线程，
+                    // 且内置 assets 的 HOSTS 已同步为实测可用多源，热更新失败不影响取址。
+                    connectTimeout = 5_000
+                    readTimeout = 8_000
                     instanceFollowRedirects = true
                     setRequestProperty("User-Agent", "KTV-Updater/2.0")
                 }
@@ -345,6 +358,7 @@ class KtvJsBridge(context: Context) {
                         cacheFile.writeText(script, Charsets.UTF_8)
                         tempFile.delete()
                     }
+                    jsUpdateNote = "已更新(${script.length}字符)"
                     Log.i(TAG, "JS cache updated from Gitea (${script.length} chars)")
                     // 启动后刚拉到的新版本直接生效；若已有请求在执行，则留到下次启动。
                     mainHandler.post {
@@ -358,6 +372,7 @@ class KtvJsBridge(context: Context) {
                 }
             } catch (error: Throwable) {
                 tempFile.delete()
+                jsUpdateNote = "失败：${error.message?.take(80).orEmpty()}（使用内置源）"
                 Log.w(TAG, "JS update failed: ${error.message}")
             }
         }, "ktv-js-updater").start()

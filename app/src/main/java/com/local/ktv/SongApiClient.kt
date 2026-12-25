@@ -5,6 +5,7 @@ import android.os.Looper
 import android.util.Log
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -19,6 +20,8 @@ object SongApiClient {
 
     private var bridge: KtvJsBridge? = null
     @Volatile private var ready = false
+    /** 官方源连续取址失败计数：达到阈值触发降级提示（切本地曲库/换 IP）。 */
+    private val consecutiveOfficialFailures = AtomicInteger(0)
 
     @JvmStatic
     fun init(context: Context) {
@@ -65,17 +68,24 @@ object SongApiClient {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             if (localSource || pureLocal) return fetchFromDb(no, catalogPath)
             Log.w(TAG, "Synchronous request on main thread; using DB fallback only")
+            SongDiagLog.record("取址", "JS_MAIN_THREAD", number = no, detail = "主线程同步请求，已跳过网络取址")
             return null
         }
         // 本地多聚曲库：按 Song.catalogPath 精准取址；两库并用时绝不把官方编号拿去多聚解析。
         if (localSource || pureLocal) {
-            CatalogRegistry.resolveByNumber(catalogPath, no)?.takeIf(String::isNotEmpty)?.let { return it }
-            return null
+            val localUrl = CatalogRegistry.resolveByNumber(catalogPath, no)?.takeIf(String::isNotEmpty)
+            if (localUrl == null) {
+                SongDiagLog.record("多聚取址", "LOCAL_NO_URL", number = no, catalog = catalogPath.orEmpty(),
+                    detail = "按编号未解析到直链，详见「多聚内置」阶段记录")
+            }
+            return localUrl
         }
         val bridge = bridge ?: return resolveNatively(no, resolution, h265)
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。
         // （极米 H1S 实测：每次都等满 15 秒，远程日志里每首歌前都有一条「15s 未就绪」。）
         if (bridge.isUnavailable()) {
+            SongDiagLog.record("JS 桥", "JS_UNAVAILABLE", number = no,
+                detail = "${bridge.diagnosticState()}，已切原生取址")
             return resolveNatively(no, resolution, h265)
         }
         // 等待 JS 桥"当前"真正就绪。首次冷启动时隐藏 WebView 的初始化在低性能设备
@@ -94,6 +104,8 @@ object SongApiClient {
             // 并把"不可用"记成持久状态（只上报一次），后续点歌不再等这 15 秒。
             Log.w(TAG, "Bridge not ready after wait, native resolver")
             bridge.markUnavailable("15s 未就绪")
+            SongDiagLog.record("JS 桥", "JS_NOT_READY", number = no,
+                detail = "等待 15s 未就绪，已标记不可用并切原生取址")
             return resolveNatively(no, resolution, h265)
         }
         val result = AtomicReference<String?>()
@@ -110,7 +122,12 @@ object SongApiClient {
         val url = result.get() ?: resolveNatively(no, resolution, h265)
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
+            consecutiveOfficialFailures.set(0)
             Eac19WindowGuard.noteUrlOk()
+        } else if (consecutiveOfficialFailures.incrementAndGet() >= 3) {
+            // 官方源连续多首都取不到地址(不仅限风控 403)：弹一次降级提示，
+            // 引导用户切到本地曲库或换 IP，避免只报「无法生成下载地址」而束手无策。
+            Eac19WindowGuard.noteRiskBlocked()
         }
         return url
     }
@@ -154,4 +171,17 @@ object SongApiClient {
     @JvmStatic
     fun lastSongSourceHost(): String =
         bridge?.lastSongSourceHost?.takeIf { it.isNotEmpty() } ?: SongUrlResolver.lastHost
+
+    /** 诊断页用的 JS 桥与取址通道状态。 */
+    @JvmStatic
+    fun diagStatus(): String {
+        val b = bridge
+        val state = when {
+            b == null -> "未初始化"
+            b.isReady() -> "就绪（JS 主路径）"
+            b.isUnavailable() -> "不可用（${b.diagnosticState()}）"
+            else -> "初始化中/未就绪"
+        }
+        return "JS 桥：$state；最近命中源：${lastSongSourceHost().ifEmpty { "无" }}"
+    }
 }

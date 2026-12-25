@@ -35,17 +35,23 @@ object SongUrlResolver {
     private const val APP_ID = "d4eeacc6cec3434fbc8c41608a3056a0"
     private const val APP_KEY = "024210cba40d4385a93e6c2d3249bfb5"
     private const val SDK_KEY = "19042303a8374f67ae3fe1e25c97936f"
-    private const val VER = "2.0"
-    private const val VN = "4.1.3.03281430"
+    // 与 assets/mobile/ktv_api.js 的 CONFIG 保持严格一致：
+    // 之前这里停留在旧版 VER=2.0 / VN=4.1.3.03281430，而 JS 已升级到 VER=4 /
+    // VN=4.100.5.11121504，导致 WebView 不可用的老盒子走原生兜底时签名参数与源站不匹配。
+    private const val VER = "4"
+    private const val VN = "4.100.5.11121504"
     private const val TIMEOUT_MS = 8_000
 
+    // 实测(2026-12-25)可用的多源列表：优先放已验证可返回 i.php + do.php 的源，
+    // 逐个动态排序（失败沉底），不再指望单一已失效的 zk.ktv1.top:6677。
     private val DEFAULT_HOSTS = listOf(
-        "http://w.w345.my",
-        "http://desktok.top",
-        "http://mm.kk456.top",
         "http://w.w345.my:66",
         "http://z.w345.my",
         "http://b.sktv.top",
+        "http://desktok.top",
+        "http://zk.ktv1.top:6677",
+        "http://w.w345.my",
+        "http://mm.kk456.top",
         "http://w345.my",
     )
 
@@ -131,18 +137,30 @@ object SongUrlResolver {
                     "NATIVE-SONG 取址成功 编号=$musicno 源=$host urlHost=$urlHost " +
                         "第${index + 1}个源 用时=${elapsed}ms",
                 )
+                SongDiagLog.record(
+                    "原生取址", "OK", number = musicno, source = host,
+                    detail = "urlHost=$urlHost 第${index + 1}个源 用时=${elapsed}ms",
+                )
                 return url
             }
-            lastDetail = when {
-                url.isNullOrEmpty() -> "no-url"
-                else -> "demo-or-mismatch"
-            }
+            lastDetail = "no-url"
             demote(host)
         }
 
         val elapsed = System.currentTimeMillis() - startedAt
         MiliLog.error("NATIVE-SONG 全部源失败 编号=$musicno 详情=$lastDetail 用时=${elapsed}ms")
+        SongDiagLog.record(
+            "原生取址", "ALL_SOURCE_FAIL", number = musicno,
+            detail = "$lastDetail 共${hosts.size}个源 用时=${elapsed}ms",
+        )
         return null
+    }
+
+    /** 诊断页用的原生源状态：当前源顺序、最近命中源与 CONFIG 版本。 */
+    fun diagStatus(): String {
+        val order = synchronized(hostOrder) { hostOrder.toList() }
+        return "原生取址 VER=$VER VN=$VN；最近命中=${lastHost.ifEmpty { "无" }}；" +
+            "源顺序(${order.size})：\n" + order.joinToString("\n") { "  $it" }
     }
 
     // ─── 协议实现 ───────────────────────────────────────
@@ -188,18 +206,30 @@ object SongUrlResolver {
         val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val status = envelope.optInt("status")
         if (status !in 200..299) {
-            MiliLog.warn(
-                "NATIVE-SONG HTTP $status ${runCatching { java.net.URI(url).host }.getOrNull()} " +
-                    "err=${envelope.optString("error").take(80)}",
-            )
+            val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty()
+            MiliLog.warn("NATIVE-SONG HTTP $status $host err=${envelope.optString("error").take(80)}")
+            SongDiagLog.record("原生取址", "HTTP_$status", source = host, httpCode = status,
+                detail = envelope.optString("error").take(120))
             return null
         }
         val body = envelope.optString("body")
         if (body.isBlank()) return null
-        return runCatching { JSONObject(body) }.getOrElse {
+        val json = runCatching { JSONObject(body) }.getOrElse {
             MiliLog.warn("NATIVE-SONG 响应非 JSON: ${body.take(120)}")
+            SongDiagLog.record("原生取址", "BAD_JSON",
+                source = runCatching { java.net.URI(url).host }.getOrNull().orEmpty(),
+                detail = body.take(120))
             null
+        } ?: return null
+        // 风控 403：源站按出口 IP 发放试用窗口，窗口外 do.php 返回「检测到异常行为」。
+        // 通知 UI 弹一次换 IP 提示，并落细分诊断码，避免每首歌都只报「无法生成下载地址」。
+        if (json.optInt("code") == 403 || json.optString("msg").contains("异常行为")) {
+            val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty()
+            Eac19WindowGuard.noteRiskBlocked()
+            SongDiagLog.record("原生取址", "RISK_403", source = host, httpCode = 403,
+                detail = json.optString("msg").take(120))
         }
+        return json
     }
 
     // 广告过滤已按需求全部移除: 原生取址结果(原 isTrustedSongUrl/wb66/IP/R2/文件名校验)不再拦截。

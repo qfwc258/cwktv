@@ -271,6 +271,19 @@ object CatalogRegistry {
         }
     }
 
+    /** 诊断页用的曲库摘要：启用状态、歌曲数与引擎是否就绪。 */
+    fun diagStatus(): String = buildString {
+        val items = runCatching { catalogs() }.getOrDefault(emptyList())
+        append("启用模式：").append(if (isPureLocal()) "纯本地多聚" else if (hasOfficial()) "官方 Muse + 本地多聚" else "未就绪")
+        append("；启用曲库 ").append(items.count { it.enabled }).append(" / ").append(items.size)
+        for (item in items) {
+            append('\n').append(if (item.enabled) "[启用]" else "[停用] ")
+                .append(item.name).append(" (").append(item.kind).append(") ")
+                .append(item.songCount).append(" 首")
+                .append(if (item.ready) "" else " · 未就绪")
+        }
+    }
+
     /**
      * 添加一个本地曲库并启用；重复添加同一路径时仅确保启用。
      * [replaceSameSource] 为 true 时停用同来源旧版（保留文件与记录，可随时重新启用）。
@@ -327,6 +340,24 @@ object CatalogRegistry {
     fun setEnabled(path: String, enabled: Boolean) = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         saveEntries(entries.map { if (it.path == path) it.copy(enabled = enabled) else it })
+        activateAll()
+    }
+
+    /** 是否已有启用的本地多聚曲库（可作为 Muse 不可用时的降级播放源）。 */
+    fun hasEnabledLocal(): Boolean = catalogs().any { it.enabled && it.kind == "local" }
+
+    /** 官方 Muse 不可用时一键切为纯本地曲库模式：停用官方、保留/启用全部本地库。 */
+    fun switchToLocalOnly(): Boolean = withWrite {
+        if (entries.isEmpty()) entries = loadEntries()
+        val hasLocal = entries.any { it.kind == "local" }
+        if (!hasLocal) return@withWrite false
+        saveEntries(entries.map { e ->
+            when {
+                e.kind == "official" -> e.copy(enabled = false)
+                e.kind == "local" -> e.copy(enabled = true)
+                else -> e
+            }
+        })
         activateAll()
     }
 

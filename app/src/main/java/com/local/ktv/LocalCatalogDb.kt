@@ -87,9 +87,24 @@ internal val URL_COLS = arrayOf(
     /** 播放直链缓存按「来源库路径|编号」隔离，避免多个曲库编号相同时串歌。 */
     private val URL_CACHE = HashMap<String, String>()
     private val URL_CACHE_EXP = HashMap<String, Long>()
+    // 多聚内置解析返回的 ktvmedia.mysoto.cc 链接带短期 auth_key，缓存过久(原 10 分钟)
+    // 会在下载排队时复用过期链接导致 403/下载失败；收敛到 60 秒并保证失败重试可强制刷新。
+    private const val URL_CACHE_TTL_MS = 60_000L
     private val JSON_DATA = Regex("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
 
+    /** 歌曲已在源站下线(40002)，此类失败应直接跳过，不反复重试或请求刷新地址。 */
+    class SongOfflineException : IOException("歌曲已下线")
+
     private fun urlCacheKey(catalogPath: String?, num: Long): String = "${catalogPath.orEmpty()}|$num"
+
+    /** 下载失败重试前清掉该编号缓存，强制重新向源站取新 auth_key 链接。 */
+    fun invalidateUrlCache(num: Long, catalogPath: String? = null) {
+        synchronized(URL_CACHE) {
+            val key = urlCacheKey(catalogPath, num)
+            URL_CACHE.remove(key)
+            URL_CACHE_EXP.remove(key)
+        }
+    }
 
 class LocalCatalogDb(private val initialPath: String = "") {
     init {
@@ -203,7 +218,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
             val key = urlCacheKey(activePath(), num)
             synchronized(URL_CACHE) {
                 URL_CACHE[key] = direct
-                URL_CACHE_EXP[key] = System.currentTimeMillis() + 600_000L
+                URL_CACHE_EXP[key] = System.currentTimeMillis() + URL_CACHE_TTL_MS
             }
         }
         return direct
@@ -1319,6 +1334,11 @@ class LocalCatalogDb(private val initialPath: String = "") {
         if (num < 0) return null
         return runCatching { builtinPlayUrl(num, catalogPath) }.onFailure {
             Log.w(TAG, "builtinPlayUrl failed: $catalogPath|$num", it)
+            if (it !is SongOfflineException) {
+                SongDiagLog.record("多聚内置", "DUOJU_HTTP_FAIL", number = num.toString(),
+                    catalog = catalogPath.orEmpty(), source = PLAY_URL,
+                    detail = it.message?.take(140).orEmpty())
+            }
         }.getOrNull()
     }
 
@@ -1336,16 +1356,28 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 val resp = httpPost(PLAY_URL, aesEcb(true, "{\"number\":$num}"), true).trim()
                     .let { if (it.startsWith("\"") && it.endsWith("\"") && it.length >= 2) it.substring(1, it.length - 1) else it }
                 val plain = aesEcb(false, resp)
+                if (plain.contains("\"statusCode\":40002") || plain.contains("歌曲已下线")) {
+                    // 源站明确该编号已下线：直接跳过(不重复请求、不触发多轮重试)。
+                    SongDiagLog.record("多聚内置", "SONG_OFFLINE", number = num.toString(),
+                        catalog = catalogPath.orEmpty(), source = PLAY_URL, detail = "歌曲已下线")
+                    throw SongOfflineException()
+                }
                 val data = JSON_DATA.find(plain)?.groupValues?.getOrNull(1)?.let { unescapeJson(it) }.orEmpty()
                 if (data.startsWith("http")) {
                     synchronized(URL_CACHE) {
                         URL_CACHE[key] = data
-                        URL_CACHE_EXP[key] = System.currentTimeMillis() + 600_000L
+                        URL_CACHE_EXP[key] = System.currentTimeMillis() + URL_CACHE_TTL_MS
                     }
+                    SongDiagLog.record("多聚内置", "OK", number = num.toString(),
+                        catalog = catalogPath.orEmpty(), source = PLAY_URL,
+                        detail = "urlHost=${runCatching { java.net.URI(data).host }.getOrNull() ?: "?"}")
                     return data
                 }
                 lastErr = plain.take(120)
+                SongDiagLog.record("多聚内置", "DUOJU_NO_URL", number = num.toString(),
+                    catalog = catalogPath.orEmpty(), source = PLAY_URL, detail = lastErr)
             } catch (t: Throwable) {
+                if (t is SongOfflineException) throw t
                 lastErr = t.toString()
             }
             resetValidator()

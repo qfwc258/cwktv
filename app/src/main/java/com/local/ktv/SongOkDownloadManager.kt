@@ -223,6 +223,11 @@ object SongOkDownloadManager {
                 MiliLog.error(
                     "点歌编号=$musicNo 标题=${song.title} 请求源=$srcHost 状态=失败 详情=无法生成下载地址",
                 )
+                SongDiagLog.record(
+                    "取址", "URL_RESOLVE_FAIL", title = song.title, number = musicNo,
+                    catalog = song.catalogPath.orEmpty().ifEmpty { "官方 Muse" }, source = srcHost,
+                    detail = "无法生成下载地址，详见上方细分阶段记录",
+                )
                 ""
             }
         }
@@ -309,9 +314,16 @@ object SongOkDownloadManager {
                 if (manuallyCanceled.remove(key)) return
                 if (cause != EndCause.COMPLETED) {
                     val retryable = forcedReason != null || cause != EndCause.CANCELED
+                    val response = if (httpResponseCode > 0) " HTTP $httpResponseCode" else ""
+                    if (httpResponseCode == 403 || httpResponseCode == 404) {
+                        SongDiagLog.record("CDN 下载", "CDN_$httpResponseCode", title = song.title,
+                            number = song.id, catalog = song.catalogPath.orEmpty().ifEmpty { "官方 Muse" },
+                            source = runCatching { java.net.URI(song.downloadUrl.orEmpty()).host }.getOrNull().orEmpty(),
+                            httpCode = httpResponseCode,
+                            detail = "链接可能过期或失效，将刷新地址重试（attempt=$attempt）")
+                    }
                     if (retryable && attempt < MAX_RETRY_COUNT) {
                         clearBrokenDownload(task, target)
-                        val response = if (httpResponseCode > 0) " HTTP $httpResponseCode" else ""
                         retry(song, cb, attempt + 1, forcedReason ?: "${cause.name}$response", foreground)
                     } else {
                         pending.remove(key)
@@ -320,6 +332,10 @@ object SongOkDownloadManager {
                             networkFailed[key] = song
                             Log.w(TAG, "download failed by network: ${song.title} (${cause.name})")
                         }
+                        SongDiagLog.record("CDN 下载", "DOWNLOAD_FAIL", title = song.title,
+                            number = song.id, catalog = song.catalogPath.orEmpty().ifEmpty { "官方 Muse" },
+                            httpCode = httpResponseCode,
+                            detail = "${cause.name}$response ${realCause?.message.orEmpty()}".take(140))
                         cb?.onDownloadFailed(song, cause.name + (realCause?.message?.let { ": $it" } ?: ""))
                     }
                     return
@@ -370,6 +386,9 @@ object SongOkDownloadManager {
             )
             if (!inspection.valid) {
                 Log.w(TAG, "Rejecting downloaded media for ${song.title}: ${inspection.reason}")
+                SongDiagLog.record("文件校验", "INVALID_FILE", title = song.title, number = song.id,
+                    catalog = song.catalogPath.orEmpty().ifEmpty { "官方 Muse" },
+                    detail = "${inspection.reason} size=${downloadedFile.length()}")
                 SongFileValidator.forget(downloadedFile)
                 clearBrokenDownload(task, target)
                 pending.remove(key)
@@ -463,6 +482,11 @@ object SongOkDownloadManager {
         callback?.onDownloadProgress(song, 0)
         song.downloadUrl = null
         SongApiClient.clearTokenCache()
+        // 多聚内置解析返回的链接带短期 auth_key：清掉该编号缓存，强制重新取址，
+        // 避免重试时反复拿到同一个已过期的 URL。
+        runCatching {
+            song.id.toLongOrNull()?.let { num -> LocalCatalogDb.invalidateUrlCache(num, song.catalogPath) }
+        }
         (if (foreground) foregroundIo else io).execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))
             val url = runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")

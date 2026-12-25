@@ -937,9 +937,13 @@ class MainActivity : AppCompatActivity() {
         if (hadFocus) restoreFocusAfterGuide()
     }
 
-    /** 引导卡隐藏后把焦点还给主界面，避免遥控器焦点悬空。 */
+    /** 引导卡隐藏后把焦点还给主界面，避免遥控器焦点悬空；TV 端优先落在「切歌」。 */
     private fun restoreFocusAfterGuide() {
-        val candidates = intArrayOf(R.id.btn_top_search, R.id.btn_bottom_settings, R.id.btn_bottom_exit)
+        val candidates = if (DeviceProfile.isPhone(this)) {
+            intArrayOf(R.id.btn_top_search, R.id.btn_bottom_settings, R.id.btn_bottom_exit)
+        } else {
+            intArrayOf(R.id.btn_top_next, R.id.btn_top_search, R.id.btn_bottom_settings, R.id.btn_bottom_exit)
+        }
         for (id in candidates) {
             val v = findViewById<View>(id) ?: continue
             if (v.visibility == View.VISIBLE && v.isEnabled && v.isFocusable && v.requestFocus()) return
@@ -3123,6 +3127,9 @@ class MainActivity : AppCompatActivity() {
         addControl(R.drawable.ott_ic_ctrl_replay, "重唱") { replay() }
         addControl(R.drawable.ott_ic_ctrl_volume, "调音") { showTuningDialog() }
 
+        // 控制条顺序：0 返回点歌 / 1 已点 / 2 原伴唱 / 3 切歌 / 4 暂停 / 5 重唱 / 6 调音。
+        fullScreenSwitchSong = controlItems.getOrNull(3)
+
         controlItems.forEachIndexed { index, item ->
             item.nextFocusLeftId = controlItems.getOrNull(index - 1)?.id ?: item.id
             item.nextFocusRightId = controlItems.getOrNull(index + 1)?.id ?: item.id
@@ -3212,6 +3219,7 @@ class MainActivity : AppCompatActivity() {
         fullScreenTime = null
         fullScreenSeeking = false
         fullScreenControls = null
+        fullScreenSwitchSong = null
         fullScreenProgressRow = null
         fullScreenQrOverlay = null
         fullScreenNetworkBadge = null
@@ -3231,10 +3239,17 @@ class MainActivity : AppCompatActivity() {
         if (visible && isFullScreen) {
             val controls = fullScreenControls
             if (controls != null && !controls.hasFocus()) {
-                controls.getChildAt(0)?.requestFocus()
+                focusFullScreenDefaultControl()
             }
             main.postDelayed(hideFullScreenChromeRunnable, 5000L)
         }
+    }
+
+    /** TV 端播放界面控制条默认落在「切歌」，按 OK 直接切歌而非误触「返回点歌」。 */
+    private fun focusFullScreenDefaultControl() {
+        val controls = fullScreenControls ?: return
+        if (fullScreenSwitchSong?.isEnabled == true && fullScreenSwitchSong?.requestFocus() == true) return
+        controls.getChildAt(0)?.requestFocus()
     }
 
     private var lastFullScreenTimeText = ""
@@ -8339,6 +8354,8 @@ class MainActivity : AppCompatActivity() {
     private var fullScreenTime: TextView? = null
     private var fullScreenSeeking = false
     private var fullScreenControls: LinearLayout? = null
+    /** 全屏播放控制条默认焦点：「切歌」按钮，避免 TV 端按 OK 误触「返回点歌」。 */
+    private var fullScreenSwitchSong: View? = null
     private var fullScreenProgressRow: View? = null
     private var randomLocalRequestSerial = 0L
     private var lastRandomLocalSongId: String? = null
@@ -8847,6 +8864,14 @@ class MainActivity : AppCompatActivity() {
         if (subCategoryScroll != null) subCategoryScroll!!.setVisibility(View.GONE)
         window.decorView.post {
             prepareTvFocusableTree(window.decorView)
+            // TV 端首页播放控制默认聚焦「切歌」，避免默认落在搜索或误触返回。
+            val focused = window.decorView.findFocus()
+            if (!DeviceProfile.isPhone(this) && !isFullScreen && currentPage == "首页" &&
+                !catalogGuideNeedsFocus && catalogGuide?.visibility != View.VISIBLE &&
+                (focused == null || focused === btnTopSearch)
+            ) {
+                btnTopNext?.requestFocus()
+            }
         }
     }
 
@@ -12071,7 +12096,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (center && fullScreenControls?.hasFocus() != true) {
                 setFullScreenChromeVisible(true)
-                fullScreenControls?.getChildAt(0)?.requestFocus()
+                focusFullScreenDefaultControl()
                 return true
             }
             if (direction && !fullScreenChromeVisible) {

@@ -210,6 +210,8 @@ class MainActivity : AppCompatActivity() {
     /** 播放页面右上角「网络未连接」提示。 */
     private var fullScreenNetworkBadge: TextView? = null
     private var updateCheckStarted = false
+    private var updateDownloading = false
+    private var updateDialogShowing = false
     private var compactUi = false
     private val remoteNetworkMonitor = object : Runnable {
         override fun run() {
@@ -609,6 +611,7 @@ class MainActivity : AppCompatActivity() {
         main.postDelayed(ktvHeartbeatRunnable, HEARTBEAT_INTERVAL_MS)
         main.post(lyricTicker)
         main.postDelayed({ checkAppUpdate(false) }, 2500L)
+        main.postDelayed({ checkPendingAppUpdate() }, 4000L)
         // 电视/投影等设备: 请求麦克风权限并保持输入占用, 否则麦克风声音不会输出到扬声器。
         main.postDelayed({ requestMicActivation() }, 4000L)
     }
@@ -1085,38 +1088,74 @@ class MainActivity : AppCompatActivity() {
         if (::stateDatabase.isInitialized) stateDatabase.close()
     }
 
+    /** 版本检查：启动自动检查限频（6 小时），设置页手动检查始终放行。 */
     private fun checkAppUpdate(manual: Boolean) {
         if (updateCheckStarted) return
+        if (!manual && !AppUpdateManager.shouldAutoCheck(this)) return
         updateCheckStarted = true
+        if (!manual) AppUpdateManager.markAutoChecked(this)
         if (manual) toast("正在检查更新...")
         AppUpdateManager.check(BuildConfig.VERSION_NAME) { result ->
             main.post {
                 updateCheckStarted = false
+                if (isFinishing || isDestroyed) return@post
                 result.onSuccess { release ->
                     if (release == null) {
                         if (manual) toast("当前已是最新版本 ${BuildConfig.VERSION_NAME}")
-                    } else {
+                    } else if (!updateDialogShowing) {
                         showAppUpdateDialog(release)
                     }
                 }.onFailure { error ->
                     Log.w(TAG, "Update check failed", error)
-                    if (manual) toast(error.message ?: "检查更新失败")
+                    if (manual) toast(AppUpdateManager.friendlyMessage(error))
                 }
             }
         }
     }
 
-    private fun showAppUpdateDialog(release: AppUpdateManager.Release) {
-        val notes = release.notes.trim().ifBlank { "发现新版本，建议立即更新。" }
+    /** 后台下载完成但未安装的包：进入应用时提示继续安装。 */
+    private fun checkPendingAppUpdate() {
+        if (isFinishing || isDestroyed || updateDialogShowing) return
+        val pending = AppUpdateManager.pendingApk(this) ?: return
+        val (apk, version) = pending
+        updateDialogShowing = true
         AlertDialog.Builder(this)
-            .setTitle("发现新版本 ${release.version}")
+            .setTitle("新版本已下载")
+            .setMessage("版本 $version 已下载完成，是否现在安装？")
+            .setNegativeButton("稍后", null)
+            .setPositiveButton("安装") { _, _ ->
+                AppUpdateManager.clearPendingApk(this)
+                runCatching { AppUpdateManager.install(this, apk) }
+                    .onFailure { toast("无法启动安装：${it.message}") }
+            }
+            .create().showForTv(DialogInterface.BUTTON_POSITIVE) { updateDialogShowing = false }
+    }
+
+    private fun showAppUpdateDialog(release: AppUpdateManager.Release) {
+        val sizeText = if (release.sizeBytes > 0) {
+            "（${String.format(Locale.ROOT, "%.1f", release.sizeBytes / 1024.0 / 1024.0)} MB）"
+        } else ""
+        val notes = release.notes.trim().let {
+            // Release Notes 含构建元信息与完整改动清单，TV 弹窗只展示「本版改动」正文并限长。
+            val section = it.substringAfter("### 本版改动", it).trim()
+            val clipped = if (section.length > 600) section.take(600) + "\n…" else section
+            clipped.ifBlank { "发现新版本，建议立即更新。" }
+        }
+        updateDialogShowing = true
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 ${release.version}$sizeText")
             .setMessage("${release.title}\n\n$notes")
             .setNegativeButton("稍后", null)
             .setPositiveButton("下载并安装") { _, _ -> downloadAppUpdate(release) }
-            .create().showForTv(DialogInterface.BUTTON_POSITIVE)
+            .create().showForTv(DialogInterface.BUTTON_POSITIVE) { updateDialogShowing = false }
     }
 
     private fun downloadAppUpdate(release: AppUpdateManager.Release) {
+        if (updateDownloading) {
+            toast("正在下载更新包…")
+            return
+        }
+        updateDownloading = true
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(18), dp(24), dp(12))
@@ -1138,18 +1177,34 @@ class MainActivity : AppCompatActivity() {
             }
         }) { result ->
             main.post {
-                dialog.dismiss()
+                updateDownloading = false
+                runCatching { if (dialog.isShowing) dialog.dismiss() }
+                if (isFinishing || isDestroyed) {
+                    // 下载在后台完成：记录待安装包，下次进入应用继续提示
+                    result.onSuccess { apk ->
+                        AppUpdateManager.setPendingApk(this, apk, release.version)
+                    }
+                    return@post
+                }
                 result.onSuccess { apk ->
+                    AppUpdateManager.setPendingApk(this, apk, release.version)
+                    updateDialogShowing = true
                     AlertDialog.Builder(this)
                         .setTitle("下载完成")
                         .setMessage("版本 ${release.version} 已下载，是否现在安装？")
                         .setNegativeButton("稍后", null)
-                        .setPositiveButton("安装") { _, _ -> AppUpdateManager.install(this, apk) }
-                        .create().showForTv(DialogInterface.BUTTON_POSITIVE)
+                        .setPositiveButton("安装") { _, _ ->
+                            AppUpdateManager.clearPendingApk(this)
+                            runCatching { AppUpdateManager.install(this, apk) }
+                                .onFailure { toast("无法启动安装：${it.message}") }
+                        }
+                        .create().showForTv(DialogInterface.BUTTON_POSITIVE) { updateDialogShowing = false }
                 }.onFailure { error ->
+                    updateDialogShowing = true
                     AlertDialog.Builder(this).setTitle("更新失败")
-                        .setMessage(error.message ?: "下载安装包失败")
-                        .setPositiveButton("确定", null).show()
+                        .setMessage(AppUpdateManager.friendlyMessage(error))
+                        .setPositiveButton("确定", null)
+                        .create().showForTv(DialogInterface.BUTTON_POSITIVE) { updateDialogShowing = false }
                 }
             }
         }
@@ -2446,6 +2501,7 @@ class MainActivity : AppCompatActivity() {
     private fun AlertDialog.showForTv(
         preferredButton: Int = DialogInterface.BUTTON_NEGATIVE,
         afterShow: (() -> Unit)? = null,
+        onDismiss: (() -> Unit)? = null,
     ): AlertDialog {
         val sourcePage = currentPage
         val sourceView = this@MainActivity.window.decorView.findFocus()
@@ -2477,6 +2533,7 @@ class MainActivity : AppCompatActivity() {
         }
         setOnDismissListener {
             if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
+            onDismiss?.invoke()
         }
         show()
         return this
@@ -2485,7 +2542,8 @@ class MainActivity : AppCompatActivity() {
     private fun AlertDialog.Builder.showForTv(
         preferredButton: Int = DialogInterface.BUTTON_NEGATIVE,
         afterShow: (() -> Unit)? = null,
-    ): AlertDialog = create().showForTv(preferredButton, afterShow)
+        onDismiss: (() -> Unit)? = null,
+    ): AlertDialog = create().showForTv(preferredButton, afterShow, onDismiss)
 
     /**
      * 弹窗分辨率自适应（在 [showForTv] 的 afterShow 里调用）。
@@ -4258,7 +4316,7 @@ class MainActivity : AppCompatActivity() {
                 val q = s?.toString()?.trim().orEmpty()
                 main.removeCallbacks(phoneSearchRunnable)
                 phoneSearchRunnable = Runnable { runSearch(q) }
-                main.postDelayed(phoneSearchRunnable, 280L)
+                main.postDelayed(phoneSearchRunnable, 180L)
             }
         })
         input.setOnEditorActionListener(OnEditorActionListener { _, actionId, event ->
@@ -9584,7 +9642,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleKeyboardSearch() {
         main.removeCallbacks(keyboardSearchRunnable)
-        main.postDelayed(keyboardSearchRunnable, 350L)
+        main.postDelayed(keyboardSearchRunnable, 200L)
     }
 
     private fun setSearchText(value: String) {
@@ -9990,6 +10048,8 @@ class MainActivity : AppCompatActivity() {
             }
             val singers = if (requestedQuery.isEmpty()) {
                 library.muse.singers("", "", requestedPage * 4, 4)
+            } else if (requestedPage == 0) {
+                library.muse.searchSingersQuick(requestedQuery, 4)
             } else {
                 library.muse.searchSingers(requestedQuery, "", "", requestedPage * 4, 4)
             }
@@ -10381,7 +10441,7 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(
                 R.drawable.ott_ic_data_upgrade,
                 "应用更新",
-                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：Gitea Release",
+                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：GitHub Releases",
                 "检查更新",
             ) { checkAppUpdate(true) },
             SettingsEntry(R.drawable.ott_ic_about_us, "关于", actionText = "查看") { showAboutDialog() },

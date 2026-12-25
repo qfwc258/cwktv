@@ -31,7 +31,7 @@ object CatalogRegistry {
     private const val KEY_ITEMS = "items"
     private const val OFFICIAL_PATH = "official://muse"
     private const val OFFICIAL_NAME = "官方 Muse 曲库"
-    private const val MAX_QUERY_CACHE = 8
+    private const val MAX_QUERY_CACHE = 24
     /**
      * 单库单次合并读取上限。
      *
@@ -478,6 +478,21 @@ object CatalogRegistry {
         fetch: (Source) -> MutableList<Array<String?>>,
     ): MutableList<Array<String?>> = withRead { takePage(mergedSingerRows(cacheKey, fetch), offset, limit) }
 
+    /**
+     * 逐库原生计数求和，取代「取 2000 条完整 Song 对象再合并」来算总数：
+     * 每库 COUNT 自带上限并命中索引，避免逐字输入时构造/排序 2000 个对象。
+     */
+    private fun sumCount(cacheKey: String, fetch: (Source) -> Int): Int = withRead {
+        cached(CacheKey(cacheEpoch, "count", listOf(cacheKey))) {
+            var total = 0
+            for (src in sources) {
+                total += runCatching { fetch(src) }.getOrDefault(0)
+                if (total >= MuseDatabase.SEARCH_COUNT_CAP) break
+            }
+            listOf(total.coerceAtMost(MuseDatabase.SEARCH_COUNT_CAP))
+        }.first()
+    }
+
     // ────────────────────── 与 MuseDatabase 对齐的查询 API ──────────────────────
 
     /** 给定路径是否为当前启用的本地多聚曲库（官方 Muse 库返回 false）。 */
@@ -538,12 +553,11 @@ object CatalogRegistry {
             { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
         ) }
 
-    fun searchSongCount(keyword: String?, language: String? = null): Int = withRead {
-        mergedSongs("searchSongs|$keyword|$language") { src -> src.on(
-            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
-            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
-        ) }.size
-    }
+    fun searchSongCount(keyword: String?, language: String? = null): Int =
+        sumCount("searchSongCount|$keyword|$language") { src -> src.on(
+            { it.searchSongCount(keyword, language) },
+            { it.searchSongCount(keyword, language) },
+        ) }
 
     /**
      * 实时搜索首屏快速路径：逐库只取 [limit] 条后合并去重，避免为凑齐合并排序
@@ -557,46 +571,51 @@ object CatalogRegistry {
     fun searchSongsAnyQuick(keyword: String?, limit: Int = 30): MutableList<Song> = withRead {
         val q = keyword?.trim().orEmpty()
         val take = limit.coerceIn(1, 60)
-        val perSource = take * 2
         if (q.isEmpty()) return@withRead hotSongsQuick(take)
-        val best = LinkedHashMap<String, Song>()
-        for (src in sources) {
-            val rows = runCatching {
-                src.on(
-                    { it.searchSongsAny(q, 0, perSource) },
-                    { it.searchSongsAny(q, 0, perSource) },
-                )
-            }.getOrDefault(mutableListOf())
-            for (item in rows) {
-                if (item.catalogPath == null) item.catalogPath = src.path
-                val k = songKey(item)
-                val old = best[k]
-                if (old == null || item.playCount > old.playCount) best[k] = item
+        // 逐字输入常出现回删/重复查询，命中缓存直接返回，免去磁盘 I/O。
+        cached(CacheKey(cacheEpoch, "quick", listOf("any|$q|$take"))) {
+            val perSource = take * 2
+            val best = LinkedHashMap<String, Song>()
+            for (src in sources) {
+                val rows = runCatching {
+                    src.on(
+                        { it.searchSongsAny(q, 0, perSource) },
+                        { it.searchSongsAny(q, 0, perSource) },
+                    )
+                }.getOrDefault(mutableListOf())
+                for (item in rows) {
+                    if (item.catalogPath == null) item.catalogPath = src.path
+                    val k = songKey(item)
+                    val old = best[k]
+                    if (old == null || item.playCount > old.playCount) best[k] = item
+                }
             }
-        }
-        best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+        }.toMutableList()
     }
 
     /** 热歌首屏快速路径，用途同 [searchSongsAnyQuick]。 */
     fun hotSongsQuick(limit: Int = 30): MutableList<Song> = withRead {
         val take = limit.coerceIn(1, 60)
-        val perSource = take * 2
-        val best = LinkedHashMap<String, Song>()
-        for (src in sources) {
-            val rows = runCatching {
-                src.on(
-                    { it.hotSongs(0, perSource) },
-                    { it.hotSongs(0, perSource) },
-                )
-            }.getOrDefault(mutableListOf())
-            for (item in rows) {
-                if (item.catalogPath == null) item.catalogPath = src.path
-                val k = songKey(item)
-                val old = best[k]
-                if (old == null || item.playCount > old.playCount) best[k] = item
+        cached(CacheKey(cacheEpoch, "quick", listOf("hot|$take"))) {
+            val perSource = take * 2
+            val best = LinkedHashMap<String, Song>()
+            for (src in sources) {
+                val rows = runCatching {
+                    src.on(
+                        { it.hotSongs(0, perSource) },
+                        { it.hotSongs(0, perSource) },
+                    )
+                }.getOrDefault(mutableListOf())
+                for (item in rows) {
+                    if (item.catalogPath == null) item.catalogPath = src.path
+                    val k = songKey(item)
+                    val old = best[k]
+                    if (old == null || item.playCount > old.playCount) best[k] = item
+                }
             }
-        }
-        best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+        }.toMutableList()
     }
 
     /** 综合检索（歌名 + 歌手），电视端与手机端默认搜索入口。 */
@@ -611,58 +630,86 @@ object CatalogRegistry {
             ) }
         }
 
-    fun searchSongAnyCount(keyword: String?, language: String? = null): Int = withRead {
-        mergedSongs("searchSongsAny|$keyword|$language") { src -> src.on(
-            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
-            { it.searchSongsAny(keyword, 0, MAX_MERGE_ROWS, language) },
-        ) }.size
-    }
-
-    fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit, "searchSongsBySingerKeyword|$keyword") { src -> src.on(
-            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
-            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+    fun searchSongAnyCount(keyword: String?, language: String? = null): Int =
+        sumCount("searchSongAnyCount|$keyword|$language") { src -> src.on(
+            { it.searchSongAnyCount(keyword, language) },
+            { it.searchSongAnyCount(keyword, language) },
         ) }
 
-    fun searchSongsBySingerKeywordCount(keyword: String?): Int = withRead {
-        mergedSongs("searchSongsBySingerKeyword|$keyword") { src -> src.on(
-            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
-            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
-        ) }.size
-    }
+    fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> =
+        if (offset == 0 && limit <= 60) withRead {
+            // 歌手关键词首屏：逐库只取所需条数，避免 2000 行全量合并
+            val take = limit.coerceIn(1, 60)
+            val perSource = take * 2
+            val best = LinkedHashMap<String, Song>()
+            for (src in sources) {
+                val rows = runCatching {
+                    src.on(
+                        { it.searchSongsBySingerKeyword(keyword, 0, perSource) },
+                        { it.searchSongsBySingerKeyword(keyword, 0, perSource) },
+                    )
+                }.getOrDefault(mutableListOf())
+                for (item in rows) {
+                    if (item.catalogPath == null) item.catalogPath = src.path
+                    val k = songKey(item)
+                    val old = best[k]
+                    if (old == null || item.playCount > old.playCount) best[k] = item
+                }
+            }
+            best.values.sortedByDescending { it.playCount }.take(take).toMutableList()
+        } else {
+            mergeSongs(offset, limit, "searchSongsBySingerKeyword|$keyword") { src -> src.on(
+                { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+                { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+            ) }
+        }
+
+    fun searchSongsBySingerKeywordCount(keyword: String?): Int =
+        sumCount("searchSongsBySingerKeywordCount|$keyword") { src -> src.on(
+            { it.searchSongsBySingerKeywordCount(keyword) },
+            { it.searchSongsBySingerKeywordCount(keyword) },
+        ) }
 
     /** 歌手首屏快速路径：逐库只取所需条数，供「搜索点歌」弹窗「歌星直达」行使用。 */
     fun searchSingersQuick(keyword: String?, limit: Int = 3): MutableList<Array<String?>> = withRead {
         val take = limit.coerceIn(1, 8)
-        val perSource = take * 2
-        val seen = HashSet<String>()
-        val out = ArrayList<Array<String?>>()
-        for (src in sources) {
-            val rows = runCatching {
-                src.on(
-                    { it.searchSingers(keyword, "", "", 0, perSource) },
-                    { it.searchSingers(keyword, "", "", 0, perSource) },
-                )
-            }.getOrDefault(mutableListOf())
-            for (item in rows) {
-                if (seen.add(singerRowKey(item))) out.add(item)
+        cached(CacheKey(cacheEpoch, "quick", listOf("singers|$keyword|$take"))) {
+            val perSource = take * 2
+            val seen = HashSet<String>()
+            val out = ArrayList<Array<String?>>()
+            for (src in sources) {
+                val rows = runCatching {
+                    src.on(
+                        { it.searchSingers(keyword, "", "", 0, perSource) },
+                        { it.searchSingers(keyword, "", "", 0, perSource) },
+                    )
+                }.getOrDefault(mutableListOf())
+                for (item in rows) {
+                    if (seen.add(singerRowKey(item))) out.add(item)
+                }
             }
-        }
-        out.take(take).toMutableList()
+            out.take(take).toMutableList()
+        }.toMutableList()
     }
 
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeSingerRows(offset, limit, "searchSingers|$keyword|$area|$type") { src -> src.on(
-            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
-            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
-        ) }
+        // 首屏无地区/类型筛选时走逐库限量快速路径，避免逐字输入触发 2000 行歌手合并。
+        if (offset == 0 && (area.isNullOrEmpty() || area == "全部") &&
+            (type.isNullOrEmpty() || type == "全部") && limit <= 8
+        ) {
+            searchSingersQuick(keyword, limit)
+        } else {
+            mergeSingerRows(offset, limit, "searchSingers|$keyword|$area|$type") { src -> src.on(
+                { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
+                { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
+            ) }
+        }
 
-    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int = withRead {
-        mergedSingerRows("searchSingers|$keyword|$area|$type") { src -> src.on(
-            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
-            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
-        ) }.size
-    }
+    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int =
+        sumCount("searchSingerCount|$keyword|$area|$type") { src -> src.on(
+            { it.searchSingerCount(keyword, area, type) },
+            { it.searchSingerCount(keyword, area, type) },
+        ) }
 
     fun hotSongs(offset: Int, limit: Int): MutableList<Song> =
         mergeSongs(offset, limit, "hotSongs") { src -> src.on(

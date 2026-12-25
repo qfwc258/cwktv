@@ -463,8 +463,15 @@ class LocalCatalogDb(private val initialPath: String = "") {
      * 拉丁（拼音简码）查询且曲库未自带拼音列时，用内置汉字首字母映射在内存中匹配名称。
      * 扫描有上限（60000 行），命中数也设上限，避免拖慢大库；返回可用于 SQL 反查的名称集合。
      */
+    /** 首字母兜底匹配结果缓存：同一关键词在歌曲/歌手/计数之间复用，避免逐字输入反复扫表。 */
+    private val pinyinMatchCache = LinkedHashMap<String, List<String>>()
+
     private fun pinyinMatches(keyword: String, nameColumn: String, split: Regex?, cap: Int): List<String> {
         if (!isLatinQuery(keyword)) return emptyList()
+        val cacheKey = "${activePath()}|$keyword|$nameColumn|${split != null}|$cap"
+        synchronized(pinyinMatchCache) {
+            pinyinMatchCache[cacheKey]?.let { return it }
+        }
         val out = LinkedHashSet<String>()
         synchronized(this) {
             val db = database?.takeIf { it.isOpen } ?: return emptyList()
@@ -492,7 +499,14 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 }
             }.onFailure { Log.w(TAG, "pinyinMatches failed: $keyword", it) }
         }
-        return out.toList()
+        val result = out.toList()
+        synchronized(pinyinMatchCache) {
+            pinyinMatchCache[cacheKey] = result
+            while (pinyinMatchCache.size > 32) {
+                pinyinMatchCache.remove(pinyinMatchCache.keys.first())
+            }
+        }
+        return result
     }
 
     private fun nameCondition(keyword: String, args: MutableList<String>): String {

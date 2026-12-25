@@ -69,6 +69,8 @@ jobs:
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
+          CWKTV_STORE_PASSWORD: ${{ secrets.CWKTV_STORE_PASSWORD }}
+          CWKTV_KEY_PASSWORD: ${{ secrets.CWKTV_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -103,13 +105,19 @@ jobs:
           }
           check_apk "cwktv-v${VER_NAME}-arm64.apk" "arm64-v8a" "$((VER_CODE * 10 + 2))"
           check_apk "cwktv-v${VER_NAME}-armv7a.apk" "armeabi-v7a" "$((VER_CODE * 10 + 1))"
-          # 与最近一次 Release 的 versionCode 比较，确保递增（升级安装不会因版本回退失败）
-          PREV_CODE="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' \
-            | xargs -r -I{} gh release view {} --json body --jq '.body' \
-            | sed -n 's/.*versionCode \([0-9]*\).*/\1/p' | head -1 || true)"
-          if [ -n "$PREV_CODE" ]; then
-            echo "-- 上次 Release versionCode: $PREV_CODE"
-            [ "$VER_CODE" -gt "$PREV_CODE" ] || { echo "versionCode 未递增: $VER_CODE <= $PREV_CODE"; exit 1; }
+          # 与最近一次 Release 的真实 APK versionCode 比较，确保递增（升级安装不会因版本回退失败）
+          CUR_ARM64=$((VER_CODE * 10 + 2))
+          PREV_BODY="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' \
+            | xargs -r -I{} gh release view {} --json body --jq '.body' || true)"
+          PREV_ARM64="$(printf '%s\n' "$PREV_BODY" | sed -n 's/.*APK versionCode: arm64=\([0-9]*\).*/\1/p' | head -1 || true)"
+          if [ -z "$PREV_ARM64" ]; then
+            # 兼容旧版 Release 说明（只写了 base versionCode）
+            PREV_BASE="$(printf '%s\n' "$PREV_BODY" | sed -n 's/.*versionCode \([0-9]*\).*/\1/p' | head -1 || true)"
+            [ -n "$PREV_BASE" ] && PREV_ARM64=$((PREV_BASE * 10 + 2))
+          fi
+          if [ -n "$PREV_ARM64" ]; then
+            echo "-- 上次 Release arm64 versionCode: $PREV_ARM64 (本次 $CUR_ARM64)"
+            [ "$CUR_ARM64" -gt "$PREV_ARM64" ] || { echo "versionCode 未递增: $CUR_ARM64 <= $PREV_ARM64"; exit 1; }
           fi
 
       - name: 生成 Release 说明
@@ -120,6 +128,7 @@ jobs:
           set -euo pipefail
           {
             echo "麦动 KTV v${VER_NAME}（versionCode ${VER_CODE}，沿用 cwktv 原签名密钥自动构建）"
+            echo "APK versionCode: arm64=$((VER_CODE * 10 + 2)), armv7a=$((VER_CODE * 10 + 1))"
             echo
             echo "本次构建：run #${{ github.run_number }}，提交 ${{ github.sha }}"
             echo

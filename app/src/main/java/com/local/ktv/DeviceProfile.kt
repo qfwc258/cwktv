@@ -44,6 +44,11 @@ object DeviceProfile {
         return type.also { cachedType = it }
     }
 
+    /** 配置变化（横竖屏/显示模式切换）时清除缓存，重新识别屏幕类型。 */
+    fun invalidate() {
+        cachedType = null
+    }
+
     fun isPhone(context: Context): Boolean = detect(context) == ScreenType.PHONE
     fun isTv(context: Context): Boolean = detect(context) == ScreenType.TV
 

@@ -113,19 +113,10 @@ object SongApiClient {
             .onFailure { Log.w(TAG, "native resolver failed", it) }
             .getOrNull()
 
-    /** DB cloud_url fallback —— 广告过滤已移除, 直接返回库内地址。 */
-    private fun fetchFromDb(musicno: String): String? {        try {
-            val db = MuseDatabase()
-            if (db.open()) {
-                val url = db.getCloudUrl(musicno)
-                db.close()
-                if (url != null) {
-                    return url
-                }
-            }
-        } catch (_: Exception) {}
-        return null
-    }
+    /** DB cloud_url fallback —— 直接复用已打开的多库注册表，避免每次兜底取址全量重开曲库。 */
+    private fun fetchFromDb(musicno: String): String? = runCatching {
+        if (CatalogRegistry.isOpen()) CatalogRegistry.getCloudUrl(musicno) else null
+    }.getOrNull()
 
     /**
      * 重置歌曲源会话（清 JS 侧 token / API 实例）。

@@ -32,6 +32,7 @@ class CatalogGuideView(
         fun onPickFile()
         fun onRescan()
         fun onDismiss()
+        fun onCancelDownload()
     }
 
     private val statusText: TextView
@@ -41,6 +42,7 @@ class CatalogGuideView(
     private val btnDuoju: Button
     private val btnPick: Button
     private val btnRescan: Button
+    private val btnCancel: Button
     private val dismissButton: TextView
     private var lastStatus = ""
 
@@ -140,6 +142,12 @@ class CatalogGuideView(
         moreRow.addView(btnPick, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
         moreRow.addView(btnRescan, LinearLayout.LayoutParams(0, dp(40), 1f))
         card.addView(moreRow, LinearLayout.LayoutParams(-1, -2))
+
+        btnCancel = guideButton("取消当前下载", primary = false) { actions.onCancelDownload() }.apply {
+            visibility = View.GONE
+            setTextColor(Color.rgb(255, 150, 150))
+        }
+        card.addView(btnCancel, LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(8) })
     }
 
     private fun guideButton(text: String, primary: Boolean, onClick: () -> Unit): Button =
@@ -177,8 +185,9 @@ class CatalogGuideView(
         btnPick.isEnabled = !downloading
         btnRescan.isEnabled = !downloading
         dismissButton.isEnabled = !downloading
-        btnMuse.text = if (downloading) "请稍候…" else if (compact) "官方曲库" else "下载官方曲库"
-        btnDuoju.text = if (downloading) "请稍候…" else if (compact) "多聚曲库" else "下载多聚曲库"
+        btnMuse.text = if (downloading) "下载中…" else if (compact) "官方曲库" else "下载官方曲库"
+        btnDuoju.text = if (downloading) "下载中…" else if (compact) "多聚曲库" else "下载多聚曲库"
+        btnCancel.visibility = if (downloading) View.VISIBLE else View.GONE
     }
 
     private fun dp(value: Int): Int =

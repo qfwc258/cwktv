@@ -186,16 +186,6 @@ async function loadCatalogFiles() {
   }
 }
 
-function escapeHtml(text) {
-  return String(text || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-
-function formatSize(size) {
-  const n = Number(size) || 0;
-  if (n <= 0) return "";
-  return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
-}
-
 // ─── 均衡器（与设备端 KtvEqualizer 同步，频段由设备真实能力决定）───
 function renderEqualizer(eq) {
   if (!eq) return;
@@ -397,7 +387,7 @@ document.addEventListener("click", async (event) => {
   const button = event.target.closest("button");
   if (!button) return;
   if (button.dataset.page) openPage(button.dataset.page);
-  if (button.dataset.catalogAction) {
+  else if (button.dataset.catalogAction) {
     const action = button.dataset.catalogAction;
     try {
       const path = action === "rescan" ? "/api/v1/catalog/rescan"
@@ -412,7 +402,7 @@ document.addEventListener("click", async (event) => {
       refresh();
     } catch (error) { toast(error.message); }
   }
-  if (button.dataset.catalogPath) {
+  else if (button.dataset.catalogPath) {
     try {
       const selected = decodeURIComponent(button.dataset.catalogPath);
       const enable = button.dataset.enabled !== "true";
@@ -422,9 +412,9 @@ document.addEventListener("click", async (event) => {
       refresh();
     } catch (error) { toast(error.message); }
   }
-  if (button.dataset.action) playerAction(button.dataset.action);
-  if (button.dataset.vocal) updateAudio({ vocalMode: button.dataset.vocal });
-  if (button.dataset.searchMode) {
+  else if (button.dataset.action) playerAction(button.dataset.action);
+  else if (button.dataset.vocal) updateAudio({ vocalMode: button.dataset.vocal });
+  else if (button.dataset.searchMode) {
     uiState.searchMode = button.dataset.searchMode;
     $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item === button));
     $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌曲名或拼音";
@@ -441,13 +431,13 @@ document.addEventListener("click", async (event) => {
       button.textContent = "已点"; button.disabled = true; toast("已加入歌单"); refresh();
     } catch (error) { toast(error.message); }
   }
-  if (row && button.classList.contains("top")) {
+  else if (row && button.classList.contains("top")) {
     try {
       await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "PATCH", body: "{}" });
       toast("已置顶为下一首"); loadQueue();
     } catch (error) { toast(error.message); }
   }
-  if (row && button.classList.contains("delete")) {
+  else if (row && button.classList.contains("delete")) {
     try {
       await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "DELETE" });
       toast("已从歌单移除"); loadQueue(); refresh();
@@ -476,7 +466,7 @@ $("#eqCollapse")?.addEventListener("click", () => {
   if (!collapsed) renderEqualizer(uiState.equalizer);
 });
 document.addEventListener("visibilitychange", () => { uiState.visible = !document.hidden; if (uiState.visible) refresh(); });
-// 搜索进行中暂停状态轮询: 避免与设备端 1GB 曲库查询抢 I/O。
-window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 1000);
+// 搜索进行中暂停状态轮询，并降频到 2 秒: 避免与设备端 1GB 曲库查询抢 I/O。
+window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 2000);
 refresh();
 loadHot(1);

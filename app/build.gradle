@@ -42,9 +42,12 @@ android {
             def cwktvKeystore = rootProject.file("signing/kj.keystore")
             if (cwktvKeystore.exists()) {
                 storeFile cwktvKeystore
-                storePassword "duojuktv2026"
+                // 优先由 CI Secrets 注入；未配置时回退原密码，保证原签名指纹不变。
+                def storePwd = System.getenv("CWKTV_STORE_PASSWORD")
+                def keyPwd = System.getenv("CWKTV_KEY_PASSWORD")
+                storePassword (storePwd ?: "duojuktv2026")
                 keyAlias "duojuktv"
-                keyPassword "duojuktv2026"
+                keyPassword (keyPwd ?: "duojuktv2026")
             } else {
                 storeFile file("../../ktv_keystore.jks")
                 storePassword "123456"

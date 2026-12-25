@@ -61,33 +61,8 @@ object CatalogManagerUi {
         box.addView(info(context, "勾选多个曲库可同时生效，搜歌/歌星/排行自动跨库合并；选择会持久保存。", DIM, 12f))
 
         box.addView(title(context, "已添加曲库（点行切换启用）", 14f))
-        val catalogs = CatalogRegistry.catalogs()
-        if (catalogs.isEmpty()) {
-            box.addView(info(context, "暂无曲库，请先下载或选择本地文件", DIM, 13f))
-        }
-        for (item in catalogs) {
-            val mark = if (item.enabled) "☑" else "☐"
-            val state = if (!item.available) "（文件不可用）" else "（${item.songCount} 首）"
-            val label = "$mark  ${item.name}  $state\n${item.path}"
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(
-                action(context, label, highlight = item.enabled && item.available) {
-                    dialogRef?.dismiss()
-                    onToggle(item.path, !item.enabled)
-                },
-                LinearLayout.LayoutParams(0, -2, 1f),
-            )
-            if (item.kind == "local") {
-                row.addView(
-                    action(context, "移除", color = RED) {
-                        dialogRef?.dismiss()
-                        onRemove(item.path)
-                    },
-                    LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(context, 8) },
-                )
-            }
-            box.addView(row, LinearLayout.LayoutParams(-1, -2))
-        }
+        val catalogsHolder = info(context, "正在读取曲库列表…", DIM, 13f)
+        box.addView(catalogsHolder)
 
         box.addView(title(context, "曲库操作", 14f))
         box.addView(action(context, "选择曲库文件（.db / .sqlite，添加并启用）") { dialogRef?.dismiss(); onAdd() })
@@ -106,6 +81,41 @@ object CatalogManagerUi {
             .setView(scroll)
             .setNegativeButton("关闭", null)
             .create()
+        io.execute {
+            val catalogs = runCatching { CatalogRegistry.catalogs() }.getOrDefault(emptyList())
+            main.post {
+                if (dialogRef?.isShowing != true) return@post
+                val insertAt = box.indexOfChild(catalogsHolder)
+                box.removeView(catalogsHolder)
+                if (catalogs.isEmpty()) {
+                    box.addView(info(context, "暂无曲库，请先下载或选择本地文件", DIM, 13f), insertAt.coerceAtLeast(0))
+                } else {
+                    catalogs.forEachIndexed { index, item ->
+                        val mark = if (item.enabled) "☑" else "☐"
+                        val state = if (!item.available) "（文件不可用）" else "（${item.songCount} 首）"
+                        val label = "$mark  ${item.name}  $state\n${item.path}"
+                        val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                        row.addView(
+                            action(context, label, highlight = item.enabled && item.available) {
+                                dialogRef?.dismiss()
+                                onToggle(item.path, !item.enabled)
+                            },
+                            LinearLayout.LayoutParams(0, -2, 1f),
+                        )
+                        if (item.kind == "local") {
+                            row.addView(
+                                action(context, "移除", color = RED) {
+                                    dialogRef?.dismiss()
+                                    onRemove(item.path)
+                                },
+                                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(context, 8) },
+                            )
+                        }
+                        box.addView(row, insertAt.coerceAtLeast(0) + index, LinearLayout.LayoutParams(-1, -2))
+                    }
+                }
+            }
+        }
         return dialogRef!!
     }
 

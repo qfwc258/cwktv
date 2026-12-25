@@ -2,16 +2,17 @@ package com.local.ktv
 
 import android.content.Context
 import android.util.Log
+import kotlin.concurrent.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * 多曲库聚合中心：官方 Muse 曲库与任意多个本地 .db 曲库可同时启用、合并检索。
@@ -19,9 +20,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 所有查询方法签名与 [MuseDatabase] 完全一致，[MuseDatabase] 通过 `compat` 委托本对象；
  * 因此现有 TV 点歌页、排序、歌星、分类、手机点歌端无需改动即可跨库生效。
  *
- * 持久化：启用的曲库路径/名称/类型/开关保存在 SharedPreferences，重启后自动恢复。
- * 合并策略：按 (歌名, 歌手) 去重、按 playCount 降序，正确支持分页 offset/limit；
- * 播放取址按歌曲自带 [Song.catalogPath] 定位来源库，避免跨库编号冲突。
+ * 持久化：启用的曲库路径/名称/类型/开关/来源保存在 SharedPreferences，重启后自动恢复。
+ * 合并策略：按 (歌名, 歌手) 去重、同名保留热度更高者、按 playCount 降序，分页与计数
+ * 共用同一份合并结果，避免总页数与实际列表不符；播放取址按 [Song.catalogPath] 定位来源库，
+ * 直链缓存亦按「来源库|编号」隔离，杜绝跨库同编号串歌。
  */
 object CatalogRegistry {
     private const val TAG = "CatalogRegistry"
@@ -29,6 +31,9 @@ object CatalogRegistry {
     private const val KEY_ITEMS = "items"
     private const val OFFICIAL_PATH = "official://muse"
     private const val OFFICIAL_NAME = "官方 Muse 曲库"
+    private const val MAX_QUERY_CACHE = 8
+    /** 单库单次合并读取上限，防止超大曲库一次性载入导致内存溢出。 */
+    private const val MAX_MERGE_ROWS = 120_000
 
     data class CatalogItem(
         val path: String,
@@ -39,17 +44,58 @@ object CatalogRegistry {
         val available: Boolean = false,
     )
 
-    private data class Entry(val path: String, val name: String, val kind: String, val enabled: Boolean)
-    private data class Source(val path: String, val name: String, val kind: String, val engine: Any)
+    private data class Entry(
+        val path: String,
+        val name: String,
+        val kind: String,
+        val enabled: Boolean,
+        val source: String = "pick",
+    )
+
+    private data class Source(
+        val path: String,
+        val name: String,
+        val kind: String,
+        val engine: Any,
+        val songCount: Int,
+    )
+
+    private data class CacheKey(val epoch: Long, val kind: String, val args: List<Any?>)
+
+    private val rwLock = ReentrantReadWriteLock()
+    private val readLock = rwLock.readLock()
+    private val writeLock = rwLock.writeLock()
+    private val cacheLock = Any()
 
     @Volatile private var entries: List<Entry> = emptyList()
     @Volatile private var sources: List<Source> = emptyList()
     @Volatile private var official: MuseDatabase? = null
+    private var officialSig = ""
     private val locals = LinkedHashMap<String, LocalCatalogDb>()
-    private val lock = Any()
+    private val localSigs = HashMap<String, String>()
+    private val queryCache = LinkedHashMap<CacheKey, List<Any>>()
+    @Volatile private var cacheEpoch = 0L
 
     /** 当前是否有下载任务可被取消（P1 下载取消入口）。 */
     val downloadCanceled = AtomicBoolean(false)
+
+    private inline fun <T> withRead(block: () -> T): T {
+        readLock.lock()
+        try {
+            return block()
+        } finally {
+            readLock.unlock()
+        }
+    }
+
+    private inline fun <T> withWrite(block: () -> T): T {
+        writeLock.lock()
+        try {
+            return block()
+        } finally {
+            writeLock.unlock()
+        }
+    }
 
     private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
         ?: throw IllegalStateException("应用尚未初始化")
@@ -57,6 +103,8 @@ object CatalogRegistry {
     private fun prefs() = ctx().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     fun officialDbFile(): File = MuseDatabase.defaultDbFile()
+
+    private fun fileSig(file: File): String = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
 
     // ────────────────────── 持久化与启用管理 ──────────────────────
 
@@ -75,7 +123,7 @@ object CatalogRegistry {
                 val name = o.optString("name", "").ifBlank {
                     if (kind == "official") OFFICIAL_NAME else File(p).name
                 }
-                out.add(Entry(p, name, kind, o.optBoolean("enabled", true)))
+                out.add(Entry(p, name, kind, o.optBoolean("enabled", true), o.optString("source", "pick")))
             }
             if (out.none { it.path == OFFICIAL_PATH }) out.add(0, fallback[0])
             out
@@ -90,53 +138,91 @@ object CatalogRegistry {
                 .put("path", e.path)
                 .put("name", e.name)
                 .put("kind", e.kind)
-                .put("enabled", e.enabled))
+                .put("enabled", e.enabled)
+                .put("source", e.source))
         }
         runCatching { prefs().edit().putString(KEY_ITEMS, arr.toString()).apply() }
     }
 
-    /** 打开全部已启用且文件存在的曲库；返回是否至少有一个可用。 */
-    @Synchronized
-    fun activateAll(): Boolean {
+    /**
+     * 打开全部已启用且文件存在的曲库；返回是否至少有一个可用。
+     * 默认增量：只关闭已移除/变更的库、只打开新增的库，避免切库时全量重开 1GB 曲库。
+     * [force] 为 true 时强制重开全部（用于文件被外部替换后的重扫）。
+     */
+    fun activateAll(force: Boolean = false): Boolean = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
-        closeAll()
-        val built = ArrayList<Source>()
+        val desired = ArrayList<Pair<Entry, File>>()
         for (e in entries) {
             if (!e.enabled) continue
+            val file = if (e.kind == "official") officialDbFile() else File(e.path)
+            if (file.isFile) desired.add(e to file)
+        }
+        val desiredLocalPaths = desired.filter { it.first.kind == "local" }.map { it.first.path }.toSet()
+        for (path in locals.keys - desiredLocalPaths) {
+            locals.remove(path)?.close()
+            localSigs.remove(path)
+        }
+        val wantOfficial = desired.any { it.first.kind == "official" }
+        if (!wantOfficial) {
+            official?.close()
+            official = null
+            officialSig = ""
+        } else {
+            val sig = fileSig(officialDbFile())
+            val cur = official
+            if (force || cur == null || officialSig != sig) {
+                cur?.close()
+                official = MuseDatabase(officialDbFile()).takeIf { it.open() }
+                officialSig = if (official != null) sig else ""
+            }
+        }
+        val built = ArrayList<Source>()
+        for ((e, file) in desired) {
             if (e.kind == "official") {
-                val file = officialDbFile()
-                if (!file.isFile) continue
-                val db = MuseDatabase(file).takeIf { it.open() } ?: continue
-                official = db
-                built.add(Source(OFFICIAL_PATH, OFFICIAL_NAME, "official", db))
+                val db = official ?: continue
+                built.add(Source(OFFICIAL_PATH, OFFICIAL_NAME, "official", db,
+                    runCatching { db.songCount() }.getOrDefault(0)))
             } else {
-                val file = File(e.path)
-                if (!file.isFile) continue
-                val db = locals[e.path] ?: LocalCatalogDb(e.path).also { locals[e.path] = it }
-                if (!db.isOpen()) continue
-                built.add(Source(e.path, e.name, "local", db))
+                val sig = fileSig(file)
+                var db = locals[e.path]
+                if (force || db == null || !db.isOpen() || localSigs[e.path] != sig) {
+                    db?.close()
+                    val fresh = LocalCatalogDb(e.path)
+                    if (fresh.isOpen()) {
+                        locals[e.path] = fresh
+                        localSigs[e.path] = sig
+                        db = fresh
+                    } else {
+                        locals.remove(e.path)
+                        localSigs.remove(e.path)
+                        db = null
+                    }
+                }
+                val live = db ?: continue
+                built.add(Source(e.path, e.name, "local", live, live.songCount()))
             }
         }
         sources = built
-        return sources.isNotEmpty()
+        cacheEpoch++
+        sources.isNotEmpty()
     }
 
-    @Synchronized
-    fun closeAll() {
+    fun closeAll() = withWrite {
         runCatching { official?.close() }
         official = null
+        officialSig = ""
         for (db in locals.values) runCatching { db.close() }
         locals.clear()
+        localSigs.clear()
         sources = emptyList()
+        cacheEpoch++
     }
 
-    /** 关闭并重新打开全部启用曲库（重新扫描/切换后调用）。 */
-    @Synchronized
-    fun reload(): Boolean = activateAll()
+    /** 强制重开并重新统计全部启用曲库（重新扫描/切换后调用）。 */
+    fun reload(): Boolean = activateAll(force = true)
 
     /** 重新扫描常见目录，将新发现的可用曲库自动加入启用，并刷新全部已启用库。 */
-    @Synchronized
-    fun rescan(): String {
+    fun rescan(): String = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         val known = entries.map { it.path }.toSet()
         val added = ArrayList<Entry>()
@@ -144,51 +230,55 @@ object CatalogRegistry {
             val p = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
             if (p in known || added.any { it.path == p }) continue
             if (LocalCatalogDb.validateDb(f) > 0) {
-                added.add(Entry(p, f.name, "local", true))
+                added.add(Entry(p, f.name, "local", true, "rescan"))
                 LocalCatalogDb.recordHistory(f, "rescan")
             }
         }
         if (added.isNotEmpty()) saveEntries(entries + added)
-        activateAll()
-        return activePath()
+        activateAll(force = true)
+        activePath()
     }
 
-    /** 当前已启用的曲库列表（含可用状态与歌曲数）。 */
-    fun catalogs(): List<CatalogItem> {
+    /** 当前已启用的曲库列表（含可用状态与歌曲数，歌曲数在打开时缓存，不重复全表 COUNT）。 */
+    fun catalogs(): List<CatalogItem> = withRead {
         if (entries.isEmpty()) entries = loadEntries()
         val active = sources.associateBy { it.path }
-        return entries.map { e ->
+        entries.map { e ->
             val src = active[e.path]
-            val count = src?.let { s ->
-                runCatching { s.on({ it.songCount() }, { it.songCount() }) }.getOrDefault(0)
-            } ?: 0
-            CatalogItem(e.path, e.name, e.kind, e.enabled, count, src != null)
+            CatalogItem(e.path, e.name, e.kind, e.enabled, src?.songCount ?: 0, src != null)
         }
     }
 
-    /** 添加一个本地曲库并启用；重复添加同一路径时仅确保启用。 */
-    @Synchronized
-    fun addCatalog(path: String, source: String = "pick"): String {
+    /**
+     * 添加一个本地曲库并启用；重复添加同一路径时仅确保启用。
+     * [replaceSameSource] 为 true 时停用同来源旧版（保留文件与记录，可随时重新启用）。
+     */
+    fun addCatalog(path: String, source: String = "pick", replaceSameSource: Boolean = false): String = withWrite {
         val file = File(path.trim())
         if (!file.isFile) throw IOException("文件不存在：${file.absolutePath}")
         val count = LocalCatalogDb.validateDb(file)
         if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表数据）：${file.name}")
         if (entries.isEmpty()) entries = loadEntries()
         val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
-        val existing = entries.firstOrNull { it.path == canonical }
+        var list = entries
+        if (replaceSameSource && source == "download") {
+            list = list.map { if (it.source == "download" && it.path != canonical) it.copy(enabled = false) else it }
+        }
+        val existing = list.firstOrNull { it.path == canonical }
         if (existing == null) {
-            saveEntries(entries + Entry(canonical, file.name, "local", true))
-        } else if (!existing.enabled) {
-            saveEntries(entries.map { if (it.path == canonical) it.copy(enabled = true) else it })
+            saveEntries(list + Entry(canonical, file.name, "local", true, source))
+        } else {
+            saveEntries(list.map {
+                if (it.path == canonical) it.copy(enabled = true, name = file.name, source = source) else it
+            })
         }
         LocalCatalogDb.recordHistory(file, source)
         activateAll()
-        return "${file.name}（$count 首）"
+        "${file.name}（$count 首）"
     }
 
     /** 确保官方 Muse 曲库处于启用状态（不影响已启用的本地曲库）。 */
-    @Synchronized
-    fun enableOfficial() {
+    fun enableOfficial() = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         if (entries.none { it.path == OFFICIAL_PATH }) {
             saveEntries(listOf(Entry(OFFICIAL_PATH, OFFICIAL_NAME, "official", true)) + entries)
@@ -199,59 +289,58 @@ object CatalogRegistry {
     }
 
     /** 设置某个曲库的启用状态；官方 Muse 也可关闭，只保留本地库。 */
-    @Synchronized
-    fun setEnabled(path: String, enabled: Boolean) {
+    fun setEnabled(path: String, enabled: Boolean) = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         saveEntries(entries.map { if (it.path == path) it.copy(enabled = enabled) else it })
         activateAll()
     }
 
     /** 移除某个本地曲库（不删除磁盘文件，仅从启用列表移除）。 */
-    @Synchronized
-    fun removeCatalog(path: String) {
+    fun removeCatalog(path: String) = withWrite {
         if (entries.isEmpty()) entries = loadEntries()
         saveEntries(entries.filterNot { it.path == path && it.kind == "local" })
         activateAll()
     }
 
     /** 重置为仅官方 Muse 曲库（保留历史记录，不删除磁盘文件）。 */
-    @Synchronized
-    fun resetAll() {
+    fun resetAll() = withWrite {
         saveEntries(listOf(Entry(OFFICIAL_PATH, OFFICIAL_NAME, "official", true)))
         activateAll()
     }
 
     /** 是否存在已启用的本地曲库；决定首启是否跳过官方引导。 */
-    fun hasSavedCatalog(): Boolean {
+    fun hasSavedCatalog(): Boolean = withRead {
         if (entries.isEmpty()) entries = loadEntries()
-        return entries.any { it.kind == "local" && it.enabled && File(it.path).isFile }
+        entries.any { it.kind == "local" && it.enabled && File(it.path).isFile }
     }
 
-    fun activeSourcesCount(): Int = sources.size
+    fun activeSourcesCount(): Int = withRead { sources.size }
 
-    fun activePath(): String = sources.firstOrNull { it.kind == "local" }?.path.orEmpty()
-
-    fun selectedPath(): String = activePath().ifEmpty {
-        entries.firstOrNull { it.kind == "local" && it.enabled }?.path.orEmpty()
+    fun activePath(): String = withRead {
+        sources.firstOrNull { it.kind == "local" }?.path.orEmpty()
     }
 
-    fun primaryFile(): File? = sources.firstOrNull()?.let { src ->
+    fun selectedPath(): String = withRead {
+        activePath().ifEmpty {
+            entries.firstOrNull { it.kind == "local" && it.enabled }?.path.orEmpty()
+        }
+    }
+
+    fun primaryFile(): File? = withRead { sources.firstOrNull()?.let { src ->
         if (src.kind == "official") officialDbFile() else File(src.path)
-    }
+    } }
 
-    fun isOpen(): Boolean = sources.isNotEmpty()
+    fun isOpen(): Boolean = withRead { sources.isNotEmpty() }
 
-    fun currentTable(): String = sources.firstOrNull()?.let { src ->
+    fun currentTable(): String = withRead { sources.firstOrNull()?.let { src ->
         runCatching { (src.engine as? LocalCatalogDb)?.currentTable() }.getOrDefault(null)
-    } ?: "song"
+    } ?: "song" }
 
-    fun urlFields(): List<String> = sources.flatMap { src ->
+    fun urlFields(): List<String> = withRead { sources.flatMap { src ->
         runCatching { (src.engine as? LocalCatalogDb)?.urlFields().orEmpty() }.getOrDefault(emptyList())
-    }.distinct()
+    }.distinct() }
 
-    fun songCount(): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.songCount() }, { it.songCount() }) }.getOrDefault(0)
-    }
+    fun songCount(): Int = withRead { sources.sumOf { it.songCount } }
 
     fun recentCatalogs(): List<Pair<String, String>> = LocalCatalogDb.recentCatalogs()
 
@@ -266,7 +355,7 @@ object CatalogRegistry {
     fun statusSummary(): String =
         "已启用 ${sources.size} 个曲库，共 ${songCount()} 首 · ${selectionSummary()}"
 
-    // ────────────────────── 合并检索辅助 ──────────────────────
+    // ────────────────────── 合并检索辅助（分页与计数同源） ──────────────────────
 
     private inline fun <T> Source.on(
         muse: (MuseDatabase) -> T,
@@ -287,295 +376,326 @@ object CatalogRegistry {
         r.firstOrNull().orEmpty().trim().lowercase(Locale.ROOT)
             .ifEmpty { r.joinToString("|").lowercase(Locale.ROOT) }
 
-    private fun <T> mergePaged(
-        offset: Int,
-        limit: Int,
-        fetch: (Source, Int) -> MutableList<T>,
-        key: (T) -> String,
-        comparator: Comparator<T>? = null,
-    ): MutableList<T> {
-        if (limit <= 0 || sources.isEmpty()) return mutableListOf()
-        val take = (offset.toLong() + limit).coerceAtMost(800L).toInt()
-        val seen = HashSet<String>()
-        val out = ArrayList<T>()
-        for (src in sources) {
-            for (item in runCatching { fetch(src, take) }.getOrDefault(mutableListOf())) {
-                if (seen.add(key(item))) out.add(item)
+    @Suppress("UNCHECKED_CAST")
+    private fun <T : Any> cached(key: CacheKey, compute: () -> List<T>): List<T> {
+        synchronized(cacheLock) {
+            val hit = queryCache.remove(key) as? List<T>
+            if (hit != null) {
+                queryCache[key] = hit
+                return hit
             }
         }
-        if (comparator != null) out.sortWith(comparator)
-        val from = offset.coerceAtMost(out.size)
-        return out.subList(from, (from + limit).coerceAtMost(out.size)).toMutableList()
-    }
-
-    private fun <T> mergeAll(
-        fetch: (Source) -> MutableList<T>,
-        key: (T) -> String,
-    ): MutableList<T> {
-        if (sources.isEmpty()) return mutableListOf()
-        val seen = HashSet<String>()
-        val out = ArrayList<T>()
-        for (src in sources) {
-            for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
-                if (seen.add(key(item))) out.add(item)
+        val value = compute()
+        synchronized(cacheLock) {
+            queryCache[key] = value
+            while (queryCache.size > MAX_QUERY_CACHE) {
+                queryCache.remove(queryCache.keys.first())
             }
         }
-        return out
+        return value
     }
 
-    private fun <T> countDistinct(
-        fetch: (Source) -> MutableList<T>,
-        key: (T) -> String,
-    ): Int {
-        if (sources.isEmpty()) return 0
-        val seen = HashSet<String>()
-        for (src in sources) {
-            for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) seen.add(key(item))
+    /** 全量合并去重并按热度排序，分页与总数均以此为准（不再有 800 条截断）。 */
+    private fun mergedSongs(cacheKey: String, fetch: (Source) -> MutableList<Song>): List<Song> =
+        cached(CacheKey(cacheEpoch, "songs", listOf(cacheKey))) {
+            val best = LinkedHashMap<String, Song>()
+            for (src in sources) {
+                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+                    if (item.catalogPath == null) item.catalogPath = src.path
+                    val k = songKey(item)
+                    val old = best[k]
+                    if (old == null || item.playCount > old.playCount) best[k] = item
+                }
+            }
+            best.values.sortedByDescending { it.playCount }
         }
-        return seen.size
+
+    private fun mergedRows(cacheKey: String, fetch: (Source) -> MutableList<Array<String?>>): List<Array<String?>> =
+        cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
+            val seen = HashSet<String>()
+            val out = ArrayList<Array<String?>>()
+            for (src in sources) {
+                for (item in runCatching { fetch(src) }.getOrDefault(mutableListOf())) {
+                    if (seen.add(rowKey(item))) out.add(item)
+                }
+            }
+            out
+        }
+
+    private fun <T> takePage(all: List<T>, offset: Int, limit: Int): MutableList<T> {
+        if (limit <= 0 || offset < 0 || offset >= all.size) return mutableListOf()
+        return ArrayList(all.subList(offset, (offset + limit).coerceAtMost(all.size)))
     }
 
     private fun mergeSongs(
         offset: Int,
         limit: Int,
-        fetch: (Source, Int) -> MutableList<Song>,
-    ): MutableList<Song> = mergePaged(
-        offset, limit,
-        fetch = { src, take ->
-            fetch(src, take).onEach { if (it.catalogPath == null) it.catalogPath = src.path }
-        },
-        key = ::songKey,
-        comparator = compareByDescending<Song> { it.playCount },
-    )
+        cacheKey: String,
+        fetch: (Source) -> MutableList<Song>,
+    ): MutableList<Song> = withRead { takePage(mergedSongs(cacheKey, fetch), offset, limit) }
 
     private fun mergeRows(
         offset: Int,
         limit: Int,
-        fetch: (Source, Int) -> MutableList<Array<String?>>,
-    ): MutableList<Array<String?>> = mergePaged(offset, limit, fetch, ::rowKey)
+        cacheKey: String,
+        fetch: (Source) -> MutableList<Array<String?>>,
+    ): MutableList<Array<String?>> = withRead { takePage(mergedRows(cacheKey, fetch), offset, limit) }
 
     // ────────────────────── 与 MuseDatabase 对齐的查询 API ──────────────────────
 
     fun getCloudUrl(musicno: String): String? = resolveByNumber(null, musicno)
 
-    /** 按来源库解析播放直链；catalogPath 为空时遍历所有启用本地库。 */
+    /** 按所属库解析播放直链；缓存键绑定库路径，避免跨库同编号串歌。 */
     fun resolveByNumber(catalogPath: String?, number: String?): String? {
         val num = number?.trim()?.toLongOrNull() ?: return null
-        if (sources.any { it.kind == "local" }) {
-            val preferred = if (catalogPath.isNullOrEmpty()) null else
-                (sources.firstOrNull { it.kind == "local" && it.path == catalogPath }?.engine as? LocalCatalogDb)
-            val candidates = preferred?.let { listOf(it) } ?:
-                sources.mapNotNull { it.engine as? LocalCatalogDb }
-            for (db in candidates) {
-                val cached = db.cachedUrl(num)
-                if (!cached.isNullOrEmpty()) return cached
-            }
-            // 所有本地库共享按编号解析的结果缓存，避免逐库重复请求。
-            return LocalCatalogDb.resolveByNumber(num.toString())
+        val locals = withRead { sources.mapNotNull { it.engine as? LocalCatalogDb } }
+        if (locals.isEmpty()) return null
+        val preferred = if (catalogPath.isNullOrEmpty()) null else
+            locals.firstOrNull { it.activePath() == catalogPath }
+        val candidates = preferred?.let { listOf(it) } ?: locals
+        for (db in candidates) {
+            val cached = db.cachedUrl(num, db.activePath())
+            if (!cached.isNullOrEmpty()) return cached
         }
-        return null
+        return LocalCatalogDb.resolveByNumber(num.toString(), preferred?.activePath())
     }
 
     fun searchSongs(keyword: String?, offset: Int, limit: Int, language: String? = null): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.searchSongs(keyword, 0, take, language) },
-            { it.searchSongs(keyword, 0, take, language) },
+        mergeSongs(offset, limit, "searchSongs|$keyword|$language") { src -> src.on(
+            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
+            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
         ) }
 
-    fun searchSongCount(keyword: String?, language: String? = null): Int =
-        countDistinct({ src -> src.on(
-            { it.searchSongs(keyword, 0, 800, language) },
-            { it.searchSongs(keyword, 0, 800, language) },
-        ) }, ::songKey)
+    fun searchSongCount(keyword: String?, language: String? = null): Int = withRead {
+        mergedSongs("searchSongs|$keyword|$language") { src -> src.on(
+            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
+            { it.searchSongs(keyword, 0, MAX_MERGE_ROWS, language) },
+        ) }.size
+    }
 
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.searchSongsBySingerKeyword(keyword, 0, take) },
-            { it.searchSongsBySingerKeyword(keyword, 0, take) },
+        mergeSongs(offset, limit, "searchSongsBySingerKeyword|$keyword") { src -> src.on(
+            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun searchSongsBySingerKeywordCount(keyword: String?): Int = sources.sumOf { src ->
-        runCatching { src.on(
-            { it.searchSongsBySingerKeywordCount(keyword) },
-            { it.searchSongsBySingerKeywordCount(keyword) },
-        ) }.getOrDefault(0)
+    fun searchSongsBySingerKeywordCount(keyword: String?): Int = withRead {
+        mergedSongs("searchSongsBySingerKeyword|$keyword") { src -> src.on(
+            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsBySingerKeyword(keyword, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun searchSingers(keyword: String?, area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit) { src, take -> src.on(
-            { it.searchSingers(keyword, area, type, 0, take) },
-            { it.searchSingers(keyword, area, type, 0, take) },
+        mergeRows(offset, limit, "searchSingers|$keyword|$area|$type") { src -> src.on(
+            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
+            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int =
-        countDistinct({ src -> src.on(
-            { it.searchSingers(keyword, area, type, 0, 800) },
-            { it.searchSingers(keyword, area, type, 0, 800) },
-        ) }, ::rowKey)
-
-    fun hotSongs(offset: Int, limit: Int): MutableList<Song> = mergeSongs(offset, limit) { src, take ->
-        src.on({ it.hotSongs(0, take) }, { it.hotSongs(0, take) })
+    fun searchSingerCount(keyword: String?, area: String?, type: String?): Int = withRead {
+        mergedRows("searchSingers|$keyword|$area|$type") { src -> src.on(
+            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
+            { it.searchSingers(keyword, area, type, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
-    fun hdSongs(offset: Int, limit: Int): MutableList<Song> = mergeSongs(offset, limit) { src, take ->
-        src.on({ it.hdSongs(0, take) }, { it.hdSongs(0, take) })
-    }
+    fun hotSongs(offset: Int, limit: Int): MutableList<Song> =
+        mergeSongs(offset, limit, "hotSongs") { src -> src.on(
+            { it.hotSongs(0, MAX_MERGE_ROWS) }, { it.hotSongs(0, MAX_MERGE_ROWS) },
+        ) }
 
-    fun quickSongs(limit: Int): MutableList<Song> = mergeSongs(0, limit) { src, take ->
-        src.on({ it.quickSongs(take) }, { it.quickSongs(take) })
-    }
+    fun hdSongs(offset: Int, limit: Int): MutableList<Song> =
+        mergeSongs(offset, limit, "hdSongs") { src -> src.on(
+            { it.hdSongs(0, MAX_MERGE_ROWS) }, { it.hdSongs(0, MAX_MERGE_ROWS) },
+        ) }
+
+    fun quickSongs(limit: Int): MutableList<Song> =
+        mergeSongs(0, limit, "quickSongs") { src -> src.on(
+            { it.quickSongs(MAX_MERGE_ROWS) }, { it.quickSongs(MAX_MERGE_ROWS) },
+        ) }
 
     fun songsByLanguage(language: String?, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.songsByLanguage(language, 0, take) },
-            { it.songsByLanguage(language, 0, take) },
+        mergeSongs(offset, limit, "songsByLanguage|$language") { src -> src.on(
+            { it.songsByLanguage(language, 0, MAX_MERGE_ROWS) },
+            { it.songsByLanguage(language, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countByLanguage(language: String?): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.countByLanguage(language) }, { it.countByLanguage(language) }) }.getOrDefault(0)
+    fun countByLanguage(language: String?): Int = withRead {
+        mergedSongs("songsByLanguage|$language") { src -> src.on(
+            { it.songsByLanguage(language, 0, MAX_MERGE_ROWS) },
+            { it.songsByLanguage(language, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun songsByWordCount(wordCount: Int, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.songsByWordCount(wordCount, 0, take) },
-            { it.songsByWordCount(wordCount, 0, take) },
+        mergeSongs(offset, limit, "songsByWordCount|$wordCount") { src -> src.on(
+            { it.songsByWordCount(wordCount, 0, MAX_MERGE_ROWS) },
+            { it.songsByWordCount(wordCount, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countByWordCount(wordCount: Int): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.countByWordCount(wordCount) }, { it.countByWordCount(wordCount) }) }.getOrDefault(0)
+    fun countByWordCount(wordCount: Int): Int = withRead {
+        mergedSongs("songsByWordCount|$wordCount") { src -> src.on(
+            { it.songsByWordCount(wordCount, 0, MAX_MERGE_ROWS) },
+            { it.songsByWordCount(wordCount, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
-    fun languages(): MutableList<String> = mergeAll(
-        fetch = { src -> src.on({ it.languages() }, { it.languages() }) },
-        key = { it.lowercase(Locale.ROOT) },
-    )
+    fun languages(): MutableList<String> = withRead {
+        cached(CacheKey(cacheEpoch, "languages", emptyList())) {
+            val seen = HashSet<String>()
+            for (src in sources) {
+                for (l in runCatching { src.on({ it.languages() }, { it.languages() }) }.getOrDefault(mutableListOf())) {
+                    seen.add(l.lowercase(Locale.ROOT))
+                }
+            }
+            seen.toList()
+        }.toMutableList()
+    }
 
     fun singers(area: String?, type: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit) { src, take -> src.on(
-            { it.singers(area, type, 0, take) },
-            { it.singers(area, type, 0, take) },
+        mergeRows(offset, limit, "singers|$area|$type") { src -> src.on(
+            { it.singers(area, type, 0, MAX_MERGE_ROWS) },
+            { it.singers(area, type, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun singerCount(area: String? = null, type: String? = null): Int =
-        countDistinct({ src -> src.on({ it.singers(area, type, 0, 800) }, { it.singers(area, type, 0, 800) }) }, ::rowKey)
+    fun singerCount(area: String? = null, type: String? = null): Int = withRead {
+        mergedRows("singers|$area|$type") { src -> src.on(
+            { it.singers(area, type, 0, MAX_MERGE_ROWS) },
+            { it.singers(area, type, 0, MAX_MERGE_ROWS) },
+        ) }.size
+    }
 
     fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.songsBySinger(singerId, 0, take) },
-            { it.songsBySinger(singerId, 0, take) },
+        mergeSongs(offset, limit, "songsBySinger|$singerId") { src -> src.on(
+            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
+            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countSongsBySinger(singerId: String): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.countSongsBySinger(singerId) }, { it.countSongsBySinger(singerId) }) }.getOrDefault(0)
+    fun countSongsBySinger(singerId: String): Int = withRead {
+        mergedSongs("songsBySinger|$singerId") { src -> src.on(
+            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
+            { it.songsBySinger(singerId, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun searchSongsBySinger(singerId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.searchSongsBySinger(singerId, keyword, 0, take) },
-            { it.searchSongsBySinger(singerId, keyword, 0, take) },
+        mergeSongs(offset, limit, "searchSongsBySinger|$singerId|$keyword") { src -> src.on(
+            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countSearchSongsBySinger(singerId: String, keyword: String?): Int = sources.sumOf { src ->
-        runCatching { src.on(
-            { it.countSearchSongsBySinger(singerId, keyword) },
-            { it.countSearchSongsBySinger(singerId, keyword) },
-        ) }.getOrDefault(0)
+    fun countSearchSongsBySinger(singerId: String, keyword: String?): Int = withRead {
+        mergedSongs("searchSongsBySinger|$singerId|$keyword") { src -> src.on(
+            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsBySinger(singerId, keyword, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun songsBySingerName(singerName: String, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.songsBySingerName(singerName, 0, take) },
-            { it.songsBySingerName(singerName, 0, take) },
+        mergeSongs(offset, limit, "songsBySingerName|$singerName") { src -> src.on(
+            { it.songsBySingerName(singerName, 0, MAX_MERGE_ROWS) },
+            { it.songsBySingerName(singerName, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countSongsBySingerName(singerName: String): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.countSongsBySingerName(singerName) }, { it.countSongsBySingerName(singerName) }) }
-            .getOrDefault(0)
+    fun countSongsBySingerName(singerName: String): Int = withRead {
+        mergedSongs("songsBySingerName|$singerName") { src -> src.on(
+            { it.songsBySingerName(singerName, 0, MAX_MERGE_ROWS) },
+            { it.songsBySingerName(singerName, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
-    fun playlists(offset: Int, limit: Int): MutableList<Array<String?>> = mergeRows(offset, limit) { src, take ->
-        src.on({ it.playlists(0, take) }, { it.playlists(0, take) })
-    }
+    fun playlists(offset: Int, limit: Int): MutableList<Array<String?>> =
+        mergeRows(offset, limit, "playlists") { src -> src.on(
+            { it.playlists(0, MAX_MERGE_ROWS) }, { it.playlists(0, MAX_MERGE_ROWS) },
+        ) }
 
-    fun rankPlaylists(): MutableList<Array<String?>> = mergeAll(
-        fetch = { src -> src.on({ it.rankPlaylists() }, { it.rankPlaylists() }) },
-        key = ::rowKey,
-    )
+    fun rankPlaylists(): MutableList<Array<String?>> = withRead {
+        mergedRows("rankPlaylists") { src -> src.on({ it.rankPlaylists() }, { it.rankPlaylists() }) }.toMutableList()
+    }
 
     fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.rankSongs(playlistId, 0, take) },
-            { it.rankSongs(playlistId, 0, take) },
+        mergeSongs(offset, limit, "rankSongs|$playlistId") { src -> src.on(
+            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
+            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun rankSongCount(playlistId: String): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.rankSongCount(playlistId) }, { it.rankSongCount(playlistId) }) }.getOrDefault(0)
+    fun rankSongCount(playlistId: String): Int = withRead {
+        mergedSongs("rankSongs|$playlistId") { src -> src.on(
+            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
+            { it.rankSongs(playlistId, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
-    fun playlistSongCount(playlistId: String): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.playlistSongCount(playlistId) }, { it.playlistSongCount(playlistId) }) }.getOrDefault(0)
-    }
+    fun playlistSongCount(playlistId: String): Int = rankSongCount(playlistId)
 
     fun categoryPlaylists(keyword: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit) { src, take -> src.on(
-            { it.categoryPlaylists(keyword, 0, take) },
-            { it.categoryPlaylists(keyword, 0, take) },
+        mergeRows(offset, limit, "categoryPlaylists|$keyword") { src -> src.on(
+            { it.categoryPlaylists(keyword, 0, MAX_MERGE_ROWS) },
+            { it.categoryPlaylists(keyword, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun categoryPlaylistCount(keyword: String?): Int =
-        countDistinct({ src -> src.on(
-            { it.categoryPlaylists(keyword, 0, 800) },
-            { it.categoryPlaylists(keyword, 0, 800) },
-        ) }, ::rowKey)
+    fun categoryPlaylistCount(keyword: String?): Int = withRead {
+        mergedRows("categoryPlaylists|$keyword") { src -> src.on(
+            { it.categoryPlaylists(keyword, 0, MAX_MERGE_ROWS) },
+            { it.categoryPlaylists(keyword, 0, MAX_MERGE_ROWS) },
+        ) }.size
+    }
 
     fun tagGroupPlaylists(groupName: String?, offset: Int, limit: Int): MutableList<Array<String?>> =
-        mergeRows(offset, limit) { src, take -> src.on(
-            { it.tagGroupPlaylists(groupName, 0, take) },
-            { it.tagGroupPlaylists(groupName, 0, take) },
+        mergeRows(offset, limit, "tagGroupPlaylists|$groupName") { src -> src.on(
+            { it.tagGroupPlaylists(groupName, 0, MAX_MERGE_ROWS) },
+            { it.tagGroupPlaylists(groupName, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun tagGroupPlaylistCount(groupName: String?): Int = sources.sumOf { src ->
-        runCatching { src.on({ it.tagGroupPlaylistCount(groupName) }, { it.tagGroupPlaylistCount(groupName) }) }
-            .getOrDefault(0)
+    fun tagGroupPlaylistCount(groupName: String?): Int = withRead {
+        mergedRows("tagGroupPlaylists|$groupName") { src -> src.on(
+            { it.tagGroupPlaylists(groupName, 0, MAX_MERGE_ROWS) },
+            { it.tagGroupPlaylists(groupName, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.songsInPlaylist(playlistId, 0, take) },
-            { it.songsInPlaylist(playlistId, 0, take) },
+        mergeSongs(offset, limit, "songsInPlaylist|$playlistId") { src -> src.on(
+            { it.songsInPlaylist(playlistId, 0, MAX_MERGE_ROWS) },
+            { it.songsInPlaylist(playlistId, 0, MAX_MERGE_ROWS) },
         ) }
 
     fun searchSongsInPlaylist(playlistId: String, keyword: String?, offset: Int, limit: Int): MutableList<Song> =
-        mergeSongs(offset, limit) { src, take -> src.on(
-            { it.searchSongsInPlaylist(playlistId, keyword, 0, take) },
-            { it.searchSongsInPlaylist(playlistId, keyword, 0, take) },
+        mergeSongs(offset, limit, "searchSongsInPlaylist|$playlistId|$keyword") { src -> src.on(
+            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
         ) }
 
-    fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int = sources.sumOf { src ->
-        runCatching { src.on(
-            { it.countSearchSongsInPlaylist(playlistId, keyword) },
-            { it.countSearchSongsInPlaylist(playlistId, keyword) },
-        ) }.getOrDefault(0)
+    fun countSearchSongsInPlaylist(playlistId: String, keyword: String?): Int = withRead {
+        mergedSongs("searchSongsInPlaylist|$playlistId|$keyword") { src -> src.on(
+            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
+            { it.searchSongsInPlaylist(playlistId, keyword, 0, MAX_MERGE_ROWS) },
+        ) }.size
     }
 
     fun songById(songId: String?): Song? {
         if (songId.isNullOrEmpty()) return null
-        for (src in sources) {
-            val s = runCatching { src.on({ it.songById(songId) }, { it.songById(songId) }) }.getOrNull()
-            if (s != null) return s.apply { catalogPath = src.path }
+        return withRead {
+            for (src in sources) {
+                val s = runCatching { src.on({ it.songById(songId) }, { it.songById(songId) }) }.getOrNull()
+                if (s != null) return@withRead s.apply { catalogPath = src.path }
+            }
+            null
         }
-        return null
     }
 
-    fun songsByFilenames(filenames: Collection<String>): MutableList<Song> =
-        mergeSongs(0, filenames.size.coerceAtLeast(1)) { src, take ->
-            src.on({ it.songsByFilenames(filenames) }, { it.songsByFilenames(filenames) })
-        }
+    fun songsByFilenames(filenames: Collection<String>): MutableList<Song> {
+        val key = "songsByFilenames|" + filenames.sorted().joinToString("\u0001")
+        return withRead { takePage(mergedSongs(key) { src -> src.on(
+            { it.songsByFilenames(filenames) }, { it.songsByFilenames(filenames) },
+        ) }, 0, filenames.size.coerceAtLeast(1)) }
+    }
 
-    fun localPathSongs(): MutableList<Song> = mergeAll(
-        fetch = { src -> src.on({ it.localPathSongs() }, { it.localPathSongs() }) },
-        key = ::songKey,
-    )
+    fun localPathSongs(): MutableList<Song> = withRead {
+        mergedSongs("localPathSongs") { src -> src.on(
+            { it.localPathSongs() }, { it.localPathSongs() },
+        ) }.toMutableList()
+    }
 
     // ────────────────────── 在线多聚曲库下载（带版本绑定续传与取消） ──────────────────────
 
@@ -632,7 +752,7 @@ object CatalogRegistry {
             part.delete(); mark.delete()
             throw IOException("下载文件不是可识别的歌曲库")
         }
-        // 下载的新版本作为独立曲库加入，不删除旧版本，方便随时切换/并用。
+        // 下载的新版本作为独立曲库落盘，并停用同来源旧版（保留文件，可随时重新启用）。
         val finalDest = if (dest.isFile && LocalCatalogDb.validateDb(dest) == count) {
             part.delete(); mark.delete(); dest
         } else {
@@ -641,7 +761,8 @@ object CatalogRegistry {
             mark.delete()
             dest
         }
-        addCatalog(finalDest.absolutePath, "download")
+        addCatalog(finalDest.absolutePath, "download", replaceSameSource = true)
+        Log.i(TAG, "downloadDuojuDb ready: v$ver $count songs -> ${finalDest.name}")
         return "v$ver · $count 首"
     }
 

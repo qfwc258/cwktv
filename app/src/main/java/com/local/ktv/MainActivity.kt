@@ -706,6 +706,11 @@ class MainActivity : AppCompatActivity() {
                     databaseBootstrapRunning = false
                     if (localOk) {
                         onCatalogReady(localCount, "已加载多聚本地曲库：$localCount 首")
+                        // 多库并用时官方库若也在启用列表，仍按 30 天策略后台静默同步，不阻塞界面。
+                        val officialEnabled = CatalogRegistry.catalogs().any { it.kind == "official" && it.enabled }
+                        if (officialEnabled && DatabaseBootstrapper.isSyncDue()) {
+                            syncMuseDatabaseInBackground()
+                        }
                     } else {
                         catalogGuideDismissed = false
                         updateCatalogGuide("多聚本地曲库不可用，请重新选择或重置曲库", null, false)
@@ -841,8 +846,14 @@ class MainActivity : AppCompatActivity() {
 
     /** 曲库可用后的统一收尾：刷新列表、隐藏引导、释放启动随机播放。 */
     private fun onCatalogReady(count: Int, message: String?, after: Runnable? = null) {
-        catalogSongCount = count
-        catalogEngine = if (CatalogRegistry.isOpen()) "多聚本地曲库" else "官方 Muse 曲库"
+        val enabled = CatalogRegistry.catalogs().filter { it.enabled }
+        catalogSongCount = CatalogRegistry.songCount().takeIf { it > 0 } ?: count
+        catalogEngine = when {
+            enabled.size > 1 -> "${enabled.size} 库并用"
+            enabled.size == 1 && enabled.first().kind == "official" -> "官方 Muse 曲库"
+            enabled.size == 1 -> "多聚本地曲库"
+            else -> "未初始化"
+        }
         refreshLibrary(Runnable {
             hideCatalogGuide()
             if (!message.isNullOrEmpty()) toast(message)
@@ -880,6 +891,7 @@ class MainActivity : AppCompatActivity() {
                 catalogGuideDismissed = true
                 hideCatalogGuide()
             }
+            override fun onCancelDownload() = cancelCatalogDownload()
         }, compact = DeviceProfile.isPhonePortrait(this)).also { catalogGuide = it }
         if (guide.parent == null) {
             root.addView(guide, FrameLayout.LayoutParams(-1, -1))
@@ -1344,6 +1356,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        DeviceProfile.invalidate()
         DeviceProfile.applyOrientation(this)
         applyResponsiveLayout()
         if (window.decorView.isAttachedToWindow) {
@@ -3924,7 +3937,7 @@ class MainActivity : AppCompatActivity() {
                         endCatalogSwitch()
                         duojuDbMessage = "打开曲库失败：${error.message}"
                         toast(duojuDbMessage)
-                        showCatalogFilePicker(duojuBrowseDir)
+                        showCatalogManager()
                     },
                 )
             }
@@ -3963,7 +3976,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("下载曲库")
-            .setMessage("从官方接口下载最新多聚曲库？\n约 110MB，支持断点续传。\n下载完成后作为新曲库添加并启用，不影响已启用的其他曲库。")
+            .setMessage("从官方接口下载最新多聚曲库？\n约 110MB，支持断点续传。\n下载完成后自动停用同来源旧版（保留文件可随时重新启用），不影响其他来源的曲库。")
             .setPositiveButton("下载") { _, _ -> startDuojuDbDownload() }
             .setNegativeButton("取消", null)
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
@@ -3972,6 +3985,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelCatalogDownload() {
         if (!duojuDbDownloading && !catalogGuideDownloading) return
         CatalogRegistry.cancelDownload()
+        DatabaseBootstrapper.cancelDownload()
         toast("已请求取消下载")
     }
 
@@ -4012,11 +4026,17 @@ class MainActivity : AppCompatActivity() {
             .setTitle("重置曲库")
             .setMessage("恢复为仅启用官方 Muse 曲库？\n不会删除磁盘上的 db 文件与历史选择。")
             .setPositiveButton("重置") { _, _ ->
-                CatalogRegistry.resetAll()
-                duojuDbMessage = "已重置曲库，恢复官方 Muse 曲库"
-                toast(duojuDbMessage)
-                initializeDatabase()
-                showSettingsSection(1, false)
+                busy(true, "正在重置曲库...")
+                io.execute {
+                    runCatching { CatalogRegistry.resetAll() }
+                    main.post {
+                        busy(false, "")
+                        duojuDbMessage = "已重置曲库，恢复官方 Muse 曲库"
+                        toast(duojuDbMessage)
+                        initializeDatabase()
+                        showSettingsSection(1, false)
+                    }
+                }
             }
             .setNegativeButton("取消", null)
             .create().showForTv(DialogInterface.BUTTON_POSITIVE)
@@ -4747,12 +4767,13 @@ class MainActivity : AppCompatActivity() {
                 put("status", catalogGuideMessage.ifEmpty { if (library.muse.isAvailable()) "曲库已就绪" else "曲库未初始化" })
                 put("songCount", catalogSongCount)
                 put("engine", catalogEngine)
-                val enabled = CatalogRegistry.catalogs().filter { it.enabled }
+                val items = CatalogRegistry.catalogs()
+                val enabled = items.filter { it.enabled }
                 put("selectedName", enabled.joinToString(" + ") { it.name })
                 put("selectedPath", CatalogRegistry.selectedPath())
                 put("enabledCount", enabled.size)
                 val arr = JSONArray()
-                for (item in CatalogRegistry.catalogs()) {
+                for (item in items) {
                     arr.put(JSONObject()
                         .put("name", item.name)
                         .put("path", item.path)

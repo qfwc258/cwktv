@@ -14,6 +14,7 @@ import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import javax.crypto.Cipher
 
@@ -55,9 +56,17 @@ object MuseDbSync {
      * @param onProgress (百分比, 明细文案)；明细非空时优先显示（如「正在解压曲库 512MB」），
      *        因为解压/校验阶段很慢，只给百分比会让界面长时间不动、看着像卡死。
      */
+    /** 官方曲库下载取消标志；与 [CatalogRegistry.cancelDownload] 统一由 UI 触发。 */
+    val downloadCanceled = AtomicBoolean(false)
+
+    fun cancelDownload() {
+        downloadCanceled.set(true)
+    }
+
     fun download(onProgress: (Int, String?) -> Unit): File {
         val cookie = login() ?: error("登录曲库服务失败")
         val file = sync(cookie) ?: error("曲库同步失败或无可用文件")
+        if (downloadCanceled.get()) throw java.io.IOException("已取消下载")
         val version = file.version
 
         val gzFile = File(target.parentFile, "${target.name}.gz.download")
@@ -75,6 +84,7 @@ object MuseDbSync {
                     var written = 0L
                     var lastStep = -1
                     while (true) {
+                        if (downloadCanceled.get()) throw java.io.IOException("已取消下载")
                         val count = gz.read(buffer)
                         if (count < 0) break
                         out.write(buffer, 0, count)
@@ -228,6 +238,7 @@ object MuseDbSync {
                     val buffer = ByteArray(256 * 1024)
                     var read = 0L
                     while (true) {
+                        if (downloadCanceled.get()) throw java.io.IOException("已取消下载")
                         val count = input.read(buffer)
                         if (count < 0) break
                         out.write(buffer, 0, count)

@@ -66,8 +66,12 @@ object DatabaseBootstrapper {
         versionFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
 
+    /** 取消官方 Muse 曲库下载（含下载与解压阶段）。 */
+    fun cancelDownload() = MuseDbSync.cancelDownload()
+
     /** 下载曲库：仅官方 Muse 同步源；成功后记录同步时间(重置 30 天时效)。 */
     fun download(onProgress: (Int, String?) -> Unit): Result<File> {
+        MuseDbSync.downloadCanceled.set(false)
         return runCatching {
             val file = MuseDbSync.download(onProgress)
             // MuseDbSync 内部已保存版本文件；这里记录同步时间作为时效起点。
@@ -88,6 +92,9 @@ object DatabaseBootstrapper {
         .any { "enospc" in it || "no space left" in it }
 
     private fun readableError(error: Throwable): Throwable {
+        if (generateSequence(error) { it.cause }.any { it.message?.contains("已取消下载") == true }) {
+            return error
+        }
         val target = MuseDatabase.defaultDbFile()
         val free = target.parentFile?.usableSpace ?: 0L
         // 完整异常链：老设备上「表面原因」常常误导（例如 ENOSPC 其实不是块空间不足）。

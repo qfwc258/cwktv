@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/ktv668899/maidong-ktv/releases"><img src="https://img.shields.io/github/v/tag/ktv668899/maidong-ktv?label=release&amp;style=flat-square&amp;color=2f81f7&amp;sort=semver" alt="release"></a>
   <img src="https://img.shields.io/badge/platform-Android%20TV%20%7C%20Mobile-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="platform">
-  <img src="https://img.shields.io/badge/Android-5.0%2B%20(API%2021)-3DDC84?style=flat-square" alt="minSdk">
+  <img src="https://img.shields.io/badge/Android-4.4%2B%20(API%2019)-3DDC84?style=flat-square" alt="minSdk">
   <img src="https://img.shields.io/badge/Kotlin-1.9.22-7F52FF?style=flat-square&amp;logo=kotlin&amp;logoColor=white" alt="kotlin">
   <img src="https://img.shields.io/badge/Gradle-8.13-02303A?style=flat-square&amp;logo=gradle&amp;logoColor=white" alt="gradle">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-学习交流%20%2F%20禁止商用-orange?style=flat-square" alt="license"></a>
@@ -39,6 +39,7 @@
 6. **按 ABI 分别导出 APK**：云编译同时产出 `cwktv-vX.Y.Z-arm64.apk`（arm64-v8a）与 `cwktv-vX.Y.Z-armv7a.apk`（armeabi-v7a），各自携带完整 IJK SO 集合并单独签名校验。
 7. **多曲库合并同时生效**：新增 `CatalogRegistry` 聚合引擎，可同时勾选启用官方 Muse 曲库与多个本地 `.db` 曲库；搜歌、歌星、语种、分类、排行和总数跨全部启用库合并，播放时按歌曲所属库精准解析直链，避免跨库编号冲突。电视端与手机端均支持勾选/取消/移除/切换，配置持久化。
 8. **稳定性与 CI 护栏**：统一曲库操作互斥闸门、下载支持取消与版本绑定续传、官方库下载失败不丢失原有选择、重置数据库清除多库状态；引导卡与竖屏布局按屏幕尺寸自适应，目录扫描异步化并支持 SAF 免权限选文件；云编译恢复 `lintVitalRelease` 闸门，并严格校验签名指纹、ABI 纯净性与 versionCode 递增。
+9. **v0.3.6 质量与性能优化**：跨库合并去重后统一分页与计数（修复深页空白和总数偏差）；播放直链缓存按「来源库|编号」隔离，杜绝跨库编号串歌；曲库连接加读写锁与增量打开，避免切库时全量重开；官方 Muse 曲库下载（含解压）支持取消，引导卡同步提供取消入口；手机端状态轮询与曲库管理弹窗降载，扫描目录规范去重；在线下载新版自动停用同来源旧版（保留文件可回退），多库并用时官方库仍按 30 天策略静默同步；清理旧单库死代码，签名密码支持 CI Secrets 注入，Release 校验改为比对真实 APK versionCode。
 
 > **发布源说明**：本仓库（`qfwc258/cwktv`）为改进版的唯一发布源，沿用原 `signing/kj.keystore` 签名与自动云编译；`/workspace/maidong-ktv` 仅为本地改造工作副本，每次发版前单向同步并做 `diff -rq` 一致性校验。
 
@@ -65,7 +66,7 @@
 | ⏱ **边下边唱** | 已下载直接入队；未下载的后台下载，完成后自动接上队列，不打断当前这首歌 |
 | 🎚 **原唱 / 伴唱** | 一键切音轨，切换时保留播放进度与暂停状态，不用从头再来 |
 | 📚 **官方曲库** | Muse 增量同步 + 本地 SQLite，断网也能翻歌单、看收藏 |
-| 🧩 **一份 APK 通吃** | 同时打包 `armeabi-v7a` 与 `arm64-v8a`，老盒子新电视都能装 |
+| 🧩 **按 ABI 双包发布** | 分别导出 `arm64-v8a` 与 `armeabi-v7a` 独立 APK，老盒子新电视都能装 |
 
 ## 🕹 功能总览
 

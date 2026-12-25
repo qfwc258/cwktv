@@ -60,6 +60,7 @@ import kotlin.math.min
     private const val VAL_SECRET = "MYSOTO_BOOMING"
     private const val VAL_KEY = "wojiubugaosunimenglalisadeyauoei"
     private const val VAL_IV = "nglalisadeyanlei"
+    private const val MAX_SCAN_CANDIDATES = 100
 
 internal val URL_COLS = arrayOf(
         "url", "play_url", "playurl", "song_url", "mv_url", "video_url", "media_url", "ktv_url",
@@ -76,9 +77,12 @@ internal val URL_COLS = arrayOf(
     )
 
     private val VAL_LOCK = Any()
-    private val URL_CACHE = HashMap<Long, String>()
-    private val URL_CACHE_EXP = HashMap<Long, Long>()
+    /** 播放直链缓存按「来源库路径|编号」隔离，避免多个曲库编号相同时串歌。 */
+    private val URL_CACHE = HashMap<String, String>()
+    private val URL_CACHE_EXP = HashMap<String, Long>()
     private val JSON_DATA = Regex("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+
+    private fun urlCacheKey(catalogPath: String?, num: Long): String = "${catalogPath.orEmpty()}|$num"
 
 class LocalCatalogDb(private val initialPath: String = "") {
     init {
@@ -165,12 +169,13 @@ class LocalCatalogDb(private val initialPath: String = "") {
         }
     }
 
-    /** 读取按编号解析的播放地址缓存。 */
-    fun cachedUrl(num: Long): String? {
+    /** 读取按所属库路径 + 编号解析的播放地址缓存。 */
+    fun cachedUrl(num: Long, catalogPath: String? = null): String? {
         val now = System.currentTimeMillis()
+        val key = urlCacheKey(catalogPath, num)
         synchronized(URL_CACHE) {
-            val cached = URL_CACHE[num] ?: return null
-            val exp = URL_CACHE_EXP[num] ?: return null
+            val cached = URL_CACHE[key] ?: return null
+            val exp = URL_CACHE_EXP[key] ?: return null
             return cached.takeIf { now < exp }
         }
     }
@@ -203,147 +208,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
             }.getOrDefault(0)
         }
     }
-
-    /** 当前是否处于「外部多聚曲库」模式（含已保存但尚未打开的曲库）。 */
-    fun hasSavedCatalog(): Boolean {
-        val reset = prefs().getBoolean(KEY_RESET, false)
-        val path = prefs().getString(KEY_PATH, "").orEmpty()
-        return !reset && path.isNotEmpty() && File(path).isFile
-    }
-
-    /** 供 [MuseDatabase.open] 调用：若已选中外部曲库则打开并返回 true。 */
-    fun activate(): Boolean {
-        if (isOpen()) return true
-        if (prefs().getBoolean(KEY_RESET, false)) return false
-        val saved = prefs().getString(KEY_PATH, "").orEmpty()
-        if (saved.isEmpty()) return false
-        return tryOpen(File(saved), "restored")
-    }
-
-    /** 选择并启用指定曲库文件（不复制文件，直接使用原路径）；选择结果持久化，可随时更换。 */
-    @Synchronized
-    fun useDbPath(path: String?, source: String = "pick"): String {
-        val file = File(path?.trim().orEmpty())
-        if (!file.isFile) throw IOException("文件不存在：${file.absolutePath}")
-        val count = validateDb(file)
-        if (count < 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${file.name}")
-        if (isOpen() && file.absolutePath == dbPath) {
-            recordHistory(file, source)
-            return "$dbPath（表 $songTable，$count 首）"
-        }
-        if (!tryOpen(file, source)) throw IOException("打开歌曲库失败（权限或文件损坏）：${file.absolutePath}")
-        return "$dbPath（表 $songTable，$count 首）"
-    }
-
-    /** 导入曲库文件到应用统一管理目录：按源文件生成独立文件名，避免更换曲库时覆盖旧库。 */
-    @Synchronized
-    fun importDb(path: String?, progress: ((String) -> Unit)? = null): String {
-        val src = File(path?.trim().orEmpty())
-        if (!src.isFile) throw IOException("文件不存在：${src.absolutePath}")
-        val count = validateDb(src)
-        if (count <= 0) throw IOException("不是可识别的歌曲库（无 song 等歌曲表）：${src.name}")
-        managedDir.mkdirs()
-        val safeName = src.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)
-        val digest = runCatching {
-            MessageDigest.getInstance("MD5").digest(src.absolutePath.toByteArray(StandardCharsets.UTF_8))
-        }.getOrNull()
-        val hash = digest?.joinToString("") { "%02x".format(it) }?.take(8) ?: "00000000"
-        val dest = File(managedDir, "song_${safeName}_${hash}.db")
-        if (src.absolutePath == dest.absolutePath) return useDbPath(dest.absolutePath, "import")
-        if (dest.isFile && validateDb(dest) > 0) return useDbPath(dest.absolutePath, "import")
-        val part = File(managedDir, "song.db.importing")
-        val total = src.length()
-        var done = 0L
-        FileInputStream(src).use { input ->
-            FileOutputStream(part).use { output ->
-                val buf = ByteArray(256 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                    done += n
-                    if (progress != null && total > 0) {
-                        progress("导入曲库 ${done / 1048576}MB / ${total / 1048576}MB")
-                    }
-                }
-            }
-        }
-        if (validateDb(part) <= 0) {
-            part.delete()
-            throw IOException("导入校验失败，源文件可能不完整")
-        }
-        synchronized(this) {
-            database?.close()
-            database = null
-            dbPath = ""
-        }
-        if (dest.exists()) dest.delete()
-        if (!part.renameTo(dest)) {
-            part.delete()
-            throw IOException("曲库落盘失败")
-        }
-        return "曲库就绪：" + useDbPath(dest.absolutePath, "import")
-    }
-
-    fun rescanDb(): String {
-        synchronized(this) {
-            database?.close()
-            database = null
-            dbPath = ""
-            songTable = "song"
-            cols.clear()
-            resetCachesLocked()
-        }
-        val saved = prefs().getString(KEY_PATH, "").orEmpty()
-        if (saved.isNotEmpty() && runCatching { tryOpen(File(saved), "rescan") }.getOrDefault(false)) {
-            return dbPath
-        }
-        try {
-            for (f in scanCandidates()) {
-                if (tryOpen(f, "rescan")) return dbPath
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "rescanDb failed", e)
-        }
-        return ""
-    }
-
-    /** 重置/断开外部曲库，回到官方 Muse 曲库；不删除磁盘上的 db 文件与历史记录。 */
-    @Synchronized
-    fun resetDb() {
-        synchronized(this) {
-            database?.close()
-            database = null
-            dbPath = ""
-            songTable = "song"
-            cols.clear()
-            resetCachesLocked()
-        }
-        prefs().edit()
-            .remove(KEY_PATH).remove(KEY_NAME).remove(KEY_SOURCE)
-            .putBoolean(KEY_RESET, true)
-            .apply()
-    }
-
-    fun statusSummary(): String {
-        val path = dbPath.ifEmpty { prefs().getString(KEY_PATH, "").orEmpty() }
-        return if (path.isEmpty()) "未选择" else "$path（表 $songTable，${songCount()} 首）"
-    }
-
-    /** 当前已持久化的曲库路径（含已选中但尚未打开的曲库）。 */
-    fun selectedPath(): String = dbPath.ifEmpty { prefs().getString(KEY_PATH, "").orEmpty() }
-
-    /** 供设置页显示的当前曲库摘要（含持久化名称、歌曲数与完整路径）。 */
-    fun selectionSummary(): String {
-        val path = selectedPath()
-        if (path.isEmpty()) return "当前：官方 Muse 曲库 · 点击选择/更换本地曲库"
-        val name = prefs().getString(KEY_NAME, "").orEmpty().ifBlank { File(path).name }
-        val count = if (isOpen()) songCount() else 0
-        return "当前：$name（${count} 首）· $path"
-    }
-
-    // ────────────────────── 官方曲库下载 ──────────────────────
-
 
     private fun hasTable(name: String): Boolean = runCatching {
         synchronized(this) {
@@ -866,15 +730,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return query("TRIM(CAST($cPath AS TEXT)) LIKE '%/%'", null, limit = 500)
     }
 
-    /** 主线程兜底不发起网络请求；多聚编号解析由 IO 线程调用 [resolveByNumber]。 */
-    fun getCloudUrl(musicno: String): String? {
-        val num = musicno.trim().toLongOrNull() ?: return null
-        synchronized(URL_CACHE) {
-            val cached = URL_CACHE[num]
-            val exp = URL_CACHE_EXP[num]
-            return cached?.takeIf { exp != null && System.currentTimeMillis() < exp }
-        }
-    }
 
     companion object {
     @Volatile private var valCache = ""
@@ -882,7 +737,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     /** 内部统一存放导入/下载得到的曲库文件。 */
     val managedDir: File get() = File(AppPaths.databaseDir, "duoju")
-    val managedDbFile: File get() = File(managedDir, "song.db")
 
     private fun ctx(): Context = runCatching { KtvApplication.getInstance() }.getOrNull()
         ?: throw IllegalStateException("应用尚未初始化")
@@ -1039,7 +893,13 @@ class LocalCatalogDb(private val initialPath: String = "") {
             "/storage/emulated/0/Documents", "/storage/emulated/0/ktv", "/storage/emulated/0/KTV",
             "/storage/emulated/0/KTV/database", "/storage/emulated/0", "/sdcard/Download", "/sdcard",
         )
-        for (p in dirs) scanDir(File(p), 0, found)
+        val seenDirs = HashSet<String>()
+        for (p in dirs) {
+            val dir = File(p)
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (!seenDirs.add(key)) continue
+            scanDir(dir, 0, found)
+        }
         val files = runCatching { ctx().filesDir }.getOrNull()
         if (files != null) {
             scanDir(files, 0, found)
@@ -1048,20 +908,24 @@ class LocalCatalogDb(private val initialPath: String = "") {
         scanDir(AppPaths.databaseDir, 0, found)
         scanDir(managedDir, 0, found)
         val out = ArrayList<File>()
-        for (f in found.values) if (validateDb(f) > 0) out.add(f)
+        for (f in found.values) {
+            if (out.size >= MAX_SCAN_CANDIDATES) break
+            if (validateDb(f) > 0) out.add(f)
+        }
         out.sortByDescending { it.lastModified() }
         return out
     }
 
     private fun scanDir(dir: File, depth: Int, found: MutableMap<String, File>) {
-        if (depth > 2 || found.size > 200) return
+        if (depth > 2 || found.size >= 200) return
         val list = runCatching { dir.listFiles() }.getOrNull() ?: return
         for (f in list) {
             val n = f.name.lowercase(Locale.ROOT)
             if (f.isDirectory) {
                 if (!n.startsWith(".") && n != "android") scanDir(f, depth + 1, found)
             } else if (n.endsWith(".db") || n.endsWith(".sqlite") || n.endsWith(".sqlite3")) {
-                found[f.absolutePath] = f
+                val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                found[key] = f
             }
         }
     }
@@ -1088,54 +952,6 @@ class LocalCatalogDb(private val initialPath: String = "") {
             }
         }
         throw last ?: IOException("曲库接口无响应")
-    }
-
-    /** 断点续传下载官方曲库并替换当前外部曲库。 */
-    @Synchronized
-    @Throws(Exception::class)
-    fun downloadDb(url: String, progress: ((String) -> Unit)? = null): String {
-        managedDir.mkdirs()
-        val part = File(managedDir, "song.db.part")
-        val dest = managedDbFile
-        var have = if (part.isFile) part.length() else 0L
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 12_000
-        conn.readTimeout = 30_000
-        conn.setRequestProperty("User-Agent", UA)
-        if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
-        val code: Int
-        try {
-            code = conn.responseCode
-            if (code != 200 && code != 206) throw IOException("下载失败 HTTP $code")
-            if (code == 200) have = 0L
-            val total = (conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L) + have
-            conn.inputStream.use { input ->
-                FileOutputStream(part, have > 0).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = have
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        done += n
-                        if (progress != null) {
-                            progress("下载曲库 ${done / 1048576}MB" +
-                                (if (total > 0) " / ${total / 1048576}MB" else ""))
-                        }
-                    }
-                }
-            }
-        } finally {
-            runCatching { conn.disconnect() }
-        }
-        val count = validateDb(part)
-        if (count <= 0) {
-            part.delete()
-            throw IOException("下载文件不是可识别的歌曲库（无 song 等歌曲表数据）")
-        }
-        if (dest.exists()) dest.delete()
-        if (!part.renameTo(dest)) throw IOException("曲库落盘失败")
-        return dest.absolutePath
     }
 
     @JvmStatic
@@ -1193,19 +1009,21 @@ class LocalCatalogDb(private val initialPath: String = "") {
     }
 
     @JvmStatic
-    fun resolveByNumber(number: String?): String? {
+    @JvmOverloads
+    fun resolveByNumber(number: String?, catalogPath: String? = null): String? {
         val num = number?.trim()?.toLongOrNull() ?: return null
         if (num < 0) return null
-        return runCatching { builtinPlayUrl(num) }.onFailure {
-            Log.w(TAG, "builtinPlayUrl failed: $num", it)
+        return runCatching { builtinPlayUrl(num, catalogPath) }.onFailure {
+            Log.w(TAG, "builtinPlayUrl failed: $catalogPath|$num", it)
         }.getOrNull()
     }
 
-    private fun builtinPlayUrl(num: Long): String {
+    private fun builtinPlayUrl(num: Long, catalogPath: String?): String {
         val now = System.currentTimeMillis()
+        val key = urlCacheKey(catalogPath, num)
         synchronized(URL_CACHE) {
-            val cached = URL_CACHE[num]
-            val exp = URL_CACHE_EXP[num]
+            val cached = URL_CACHE[key]
+            val exp = URL_CACHE_EXP[key]
             if (cached != null && exp != null && now < exp) return cached
         }
         var lastErr = ""
@@ -1217,8 +1035,8 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 val data = JSON_DATA.find(plain)?.groupValues?.getOrNull(1)?.let { unescapeJson(it) }.orEmpty()
                 if (data.startsWith("http")) {
                     synchronized(URL_CACHE) {
-                        URL_CACHE[num] = data
-                        URL_CACHE_EXP[num] = System.currentTimeMillis() + 600_000L
+                        URL_CACHE[key] = data
+                        URL_CACHE_EXP[key] = System.currentTimeMillis() + 600_000L
                     }
                     return data
                 }

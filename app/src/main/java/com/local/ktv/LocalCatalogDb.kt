@@ -449,8 +449,64 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return out.toList()
     }
 
+    private val NAME_PINYIN_COLS = arrayOf(
+        "name_cap", "name_full", "name_trim",
+        "pinyin", "pinyin_full", "spell", "spell_full",
+        "initials", "initial", "jp", "py", "abbr",
+    )
+
+    private fun hasNamePinyinCol(): Boolean = NAME_PINYIN_COLS.any { cols.containsKey(it) }
+    private fun hasSingerPinyinCol(): Boolean = SINGER_PINYIN_COLS.any { cols.containsKey(it) }
+    private fun isLatinQuery(q: String): Boolean = q.isNotEmpty() && q.all { it.code < 128 }
+
+    /**
+     * 拉丁（拼音简码）查询且曲库未自带拼音列时，用内置汉字首字母映射在内存中匹配名称。
+     * 扫描有上限（60000 行），命中数也设上限，避免拖慢大库；返回可用于 SQL 反查的名称集合。
+     */
+    private fun pinyinMatches(keyword: String, nameColumn: String, split: Regex?, cap: Int): List<String> {
+        if (!isLatinQuery(keyword)) return emptyList()
+        val out = LinkedHashSet<String>()
+        synchronized(this) {
+            val db = database?.takeIf { it.isOpen } ?: return emptyList()
+            runCatching {
+                db.rawQuery(
+                    "SELECT $nameColumn FROM \"${songTable.replace("\"", "")}\" LIMIT 60000",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val raw = str(c, 0)
+                        if (raw.isEmpty()) continue
+                        val parts = if (split != null) raw.split(split) else listOf(raw)
+                        for (p in parts) {
+                            val name = p.trim().trim('"', '\'', '(', ')', '（', '）')
+                            if (name.isEmpty()) continue
+                            if (name.contains(keyword, true) ||
+                                PinyinInitials.initials(name).contains(keyword, true)
+                            ) {
+                                out.add(name)
+                            }
+                            if (out.size >= cap) break
+                        }
+                        if (out.size >= cap) break
+                    }
+                }
+            }.onFailure { Log.w(TAG, "pinyinMatches failed: $keyword", it) }
+        }
+        return out.toList()
+    }
+
     private fun nameCondition(keyword: String, args: MutableList<String>): String {
         val columns = nameColumns()
+        val cName = col("name", "title", "song_name") ?: columns.first()
+        // 无拼音列的本地库：拼音简码（如 yywn）用内置首字母映射兜底。
+        if (isLatinQuery(keyword) && !hasNamePinyinCol()) {
+            val hits = pinyinMatches(keyword, cName, null, 150)
+            if (hits.isNotEmpty()) {
+                val clauses = hits.map { "$cName LIKE ?" }
+                hits.forEach { args.add("%$it%") }
+                return clauses.joinToString(" OR ", "(", ")")
+            }
+        }
         val pattern = "%$keyword%"
         columns.forEach { args.add(pattern) }
         return columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
@@ -458,6 +514,16 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     private fun singerCondition(keyword: String, args: MutableList<String>): String {
         val columns = singerColumns()
+        val cSinger = col(*SINGER_NAME_COLS)
+        // 无歌手拼音列的本地库：拼音简码（如 ljj）用内置首字母映射兜底。
+        if (cSinger != null && isLatinQuery(keyword) && !hasSingerPinyinCol()) {
+            val hits = pinyinMatches(keyword, cSinger, SINGER_SPLIT, 150)
+            if (hits.isNotEmpty()) {
+                val clauses = hits.map { "$cSinger LIKE ?" }
+                hits.forEach { args.add("%$it%") }
+                return clauses.joinToString(" OR ", "(", ")")
+            }
+        }
         if (columns.isEmpty()) return "0"
         val pattern = "%$keyword%"
         columns.forEach { args.add(pattern) }
@@ -676,12 +742,17 @@ class LocalCatalogDb(private val initialPath: String = "") {
      */
     private fun searchSingerNames(q: String): List<String> {
         val cSinger = col(*SINGER_NAME_COLS) ?: return emptyList()
+        val latinQuery = isLatinQuery(q)
+        // 无歌手拼音列的本地库：拼音简码用内置首字母映射兜底，歌星页同样可搜。
+        if (latinQuery && !hasSingerPinyinCol()) {
+            return pinyinMatches(q, cSinger, SINGER_SPLIT, 40000)
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it })
+        }
         val columns = singerColumns()
         val pattern = "%$q%"
         val args = ArrayList<String>()
         repeat(columns.size) { args.add(pattern) }
         val cond = columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
-        val latinQuery = q.all { it.code < 128 }
         val out = LinkedHashSet<String>()
         synchronized(this) {
             val db = database?.takeIf { it.isOpen } ?: return emptyList()

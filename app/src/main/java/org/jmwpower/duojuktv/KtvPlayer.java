@@ -64,7 +64,7 @@ final class KtvPlayer {
     private Runnable pendingSidecarSeek;
     private long lastSeekAt;
     private float volume = 1f;
-    private static final long SIDECAR_READY_TIMEOUT_MS = 4500L;
+    private static final long SIDECAR_READY_TIMEOUT_MS = 7000L;
     private static final long SIDECAR_STALL_MS = 5000L;
 
     static KtvPlayer create() {

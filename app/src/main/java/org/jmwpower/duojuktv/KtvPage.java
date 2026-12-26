@@ -3862,6 +3862,8 @@ final class KtvPage implements ModulePage {
                 resumeOnVisible = true;
             }
         }
+        // 音轨探测可能早于 prepared 完成，这里补一次决策；startWhenPrepared 已消费。
+        onAudioPlanReady(currentAudioPlan);
         startWhenPrepared = false;
         applyVideoMatrix();
         applyTone();
@@ -4226,18 +4228,33 @@ final class KtvPage implements ModulePage {
         currentAudioPlan = plan;
         if (destroyed || player == null || audioGivenUp || audioTier != 0) return;
         if (plan == null || plan.length == 0) return;
+        // 未 prepared 时先记下探测结果，等 onPlayerPrepared 再决策，避免侧车早于主播放器
+        // 建好导致取址位置为 0、与主播放器进度错位。
+        if (!prepared) return;
         int ord = currentAudioOrdinal();
         int kind = plan[Math.max(0, Math.min(ord, plan.length - 1))];
         if (kind == KtvPlayer.SIDECAR_NONE) return;
-        if (prepared && mainCanDecodeAudio()) return;
+        // IJK 的 _getAudioCodecInfo 只返回音轨描述（即使没有解码器也非空），
+        // 必须结合真实音频输出缓存判定：主播放器确实在出声才不挂侧车。
+        if (mainAudioHasOutput()) return;
         startAudioTier(kind);
+    }
+
+    /** 主播放器是否真的在解码输出音频（不依赖 codec 字符串，避免「有描述无声音」误判）。 */
+    private boolean mainAudioHasOutput() {
+        if (player == null) return false;
+        if (!player.isIjk()) return true;
+        long cached = player.audioCachedDuration();
+        long bytes = player.audioCachedBytes();
+        return cached > 0 || bytes > 0;
     }
 
     private boolean mainCanDecodeAudio() {
         if (player == null) return false;
         if (!player.isIjk()) return true;
         String codec = player.audioCodecInfo();
-        return codec != null && !"?".equals(codec) && !codec.trim().isEmpty();
+        if (codec == null || "?".equals(codec) || codec.trim().isEmpty()) return false;
+        return mainAudioHasOutput() || positionSafe() < 1200;
     }
 
     /** 真正挂上某一种音频兜底（1=MPEG 软解，2=系统解码器）。 */
@@ -4350,13 +4367,18 @@ final class KtvPage implements ModulePage {
                 audioSelectRetries++;
                 player.selectAudioTrack(Core.vocalOriginal);
             }
+            // 核心无声判定：不只看 codec 字符串（IJK 即使没解码器也会返回音轨描述），
+            // 而是看播放一段时间后音频缓存是否始终为空。为空即「画面在放、没有音频输出」，
+            // 立刻启动侧车兜底（MPEG 软解或系统解码器）。
             if (player.isIjk() && !audioFallbackStarted && positionSafe() > 1500) {
-                boolean empty = false;
                 String codec = player.audioCodecInfo();
-                if (codec != null && !"?".equals(codec)) empty = codec.trim().isEmpty();
-                if (empty || n == 0) {
+                boolean codecEmpty = codec == null || "?".equals(codec) || codec.trim().isEmpty();
+                boolean noAudioOutput = !mainAudioHasOutput();
+                if (codecEmpty || n == 0 || noAudioOutput) {
                     audioFallbackStarted = true;
-                    KtvLog.d("ijk no audio decoder song=" + Core.current.name + " codec=" + codec + " tracks=" + n);
+                    KtvLog.d("ijk no audio output song=" + Core.current.name + " codec=" + codec
+                        + " tracks=" + n + " cached=" + player.audioCachedDuration()
+                        + " bytes=" + player.audioCachedBytes());
                     startAudioFallback();
                 }
             }

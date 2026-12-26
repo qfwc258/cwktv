@@ -148,11 +148,14 @@ final class KtvCodecAudio implements KtvPlayer.AudioSidecar {
             ex.selectTrack(idx);
             MediaFormat fmt = ex.getTrackFormat(idx);
             String mime = fmt.getString(MediaFormat.KEY_MIME);
-            if (mime == null || mime.toLowerCase(Locale.ROOT).startsWith("audio/mpeg")) {
-                throw new IOException("不是需要 MediaCodec 的音轨：" + mime);
-            }
+            if (mime == null) throw new IOException("音轨缺少 mime 信息");
+            // 不再拒绝 audio/mpeg：JLayer 侧车失败后，让系统 MediaCodec 也有机会解 MP1/MP2/MP3，
+            // 覆盖「MediaExtractor 认不出层、但系统硬解能出声」的机型。
             codec = MediaCodec.createDecoderByType(mime);
             if (codec == null) throw new IOException("设备没有该音频解码器：" + mime);
+            // 强制输出 16bit PCM：部分设备默认 24/32bit，若按 16bit 读取会无声或杂音。
+            try { fmt.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT); }
+            catch (Throwable ignored) {}
             codec.configure(fmt, null, null, 0);
             codec.start();
             if (startMs > 0) {
@@ -253,12 +256,12 @@ final class KtvCodecAudio implements KtvPlayer.AudioSidecar {
                     float v = Math.max(-1f, Math.min(1f, fb[i]));
                     sb[i] = (short) (v * 32767f);
                 }
-                at.write(sb, 0, n, AudioTrack.WRITE_BLOCKING);
+                at.write(downmix(sb, channels), 0, framesOf(n, channels), AudioTrack.WRITE_BLOCKING);
             } else {
                 int n = size / 2;
                 short[] sb = new short[n];
                 ob.order(ByteOrder.nativeOrder()).asShortBuffer().get(sb, 0, n);
-                at.write(sb, 0, n, AudioTrack.WRITE_BLOCKING);
+                at.write(downmix(sb, channels), 0, framesOf(n, channels), AudioTrack.WRITE_BLOCKING);
             }
             lastActivityAt = SystemClock.elapsedRealtime();
             if (!readyFired) {
@@ -271,6 +274,31 @@ final class KtvCodecAudio implements KtvPlayer.AudioSidecar {
                 KtvLog.d("codec audio write fail " + t);
             }
         }
+    }
+
+    /** 多声道（5.1/7.1 等）下混为立体声：createTrack 只建了单/双声道 AudioTrack，
+     *  直接把 6 声道 PCM 写进去会声道错位、无声或杂音。 */
+    private static short[] downmix(short[] src, int ch) {
+        if (ch <= 2) return src;
+        int frames = src.length / ch;
+        short[] out = new short[frames * 2];
+        for (int f = 0; f < frames; f++) {
+            int base = f * ch;
+            int l = src[base];
+            int r = src[base + 1];
+            // 中置按 0.707 混入左右；环绕按 0.5 混入对应侧，避免削波
+            if (ch >= 3) { int c = (int) (src[base + 2] * 0.707f); l += c; r += c; }
+            if (ch >= 5) { int ls = (int) (src[base + 4] * 0.5f); l += ls; }
+            if (ch >= 6) { int rs = (int) (src[base + 5] * 0.5f); r += rs; }
+            out[f * 2] = (short) Math.max(-32768, Math.min(32767, l));
+            out[f * 2 + 1] = (short) Math.max(-32768, Math.min(32767, r));
+        }
+        return out;
+    }
+
+    private static int framesOf(int samples, int ch) {
+        if (ch <= 2) return samples;
+        return (samples / ch) * 2;
     }
 
     private AudioTrack createTrack(int rate, int ch, int encoding) {

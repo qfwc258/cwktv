@@ -6,7 +6,8 @@
 
 ## 本版改动
 
-1. **v0.3.1 回退到多聚K歌原生独立版 + 迁移云编译与应用内更新**：将 `qfwc258/cwktv` 仓库整体替换为多聚K歌 v0.3.1 原生源码（包名 `org.jmwpower.duojuktv`，原生读取多聚本地曲库 DB），作为最后一个版本。① 构建迁移到 GitHub Actions：沿用 `build-app.sh` 与 `signing/kj.keystore`（签名指纹 `339b254f…` 不变），从 `version.txt` 读取三位版本号 `0.3.1` 与 versionCode 基线，按 ABI 独立编号（arm64=base×10+2、armv7a=base×10+1），校验签名指纹、ABI 纯净性与版本递增，Release 说明只显示当前版本并保留最近 3 个；② 迁移应用内更新：新增原生 `AppUpdateManager`（无 androidx 依赖）、`UpdateFileProvider` 与 `REQUEST_INSTALL_PACKAGES` 权限，基于 GitHub Releases 按 ABI 选包、走 `https://gh-proxy.com` 镜像、支持断点续传与失败重试、安装前校验包名与 versionCode，启动后自动限频检查、遥控菜单键手动检查；③ 注意包名由 `com.local.ktv` 变为 `org.jmwpower.duojuktv`，为独立应用，升级安装前需卸载旧版麦动 KTV。
+1. **v0.3.2 部分歌曲无声的解码根治**：① **真实音频输出判定**：主播放器能否出声不再只看 `audioCodecInfo()`（IJK 即使无解码器也返回音轨描述，导致「有描述无声音」误判），改用 `audioCachedDuration()`/`audioCachedBytes()` 真实解码缓存；`onAudioPlanReady()` 等 prepared 后再决策，并在 `onPlayerPrepared()` 补判，确保 MP2/AC3 等需侧车音轨不被误跳过；② **无声自愈**：`healAudioIfNeeded()` 播放超 1.5s 后若音频缓存始终为空即启动侧车兜底（MPEG 软解 / 系统解码器）；③ **系统解码器侧车加固**：`KtvCodecAudio` 强制输出 16bit PCM（避免 24/32bit 无声/杂音）、不再拒绝 `audio/mpeg`（JLayer 失败后 MediaCodec 补位）、5.1/7.1 多声道下混为立体声（修复用双声道掩码写多声道 PCM 导致的无声/错位）；④ 侧车就绪超时 4.5s→7s，降低弱网首帧慢被误判失败。
+2. **v0.3.1 回退到多聚K歌原生独立版 + 迁移云编译与应用内更新**：将 `qfwc258/cwktv` 仓库整体替换为多聚K歌 v0.3.1 原生源码（包名 `org.jmwpower.duojuktv`，原生读取多聚本地曲库 DB），作为最后一个版本。① 构建迁移到 GitHub Actions：沿用 `build-app.sh` 与 `signing/kj.keystore`（签名指纹 `339b254f…` 不变），从 `version.txt` 读取三位版本号 `0.3.1` 与 versionCode 基线，按 ABI 独立编号（arm64=base×10+2、armv7a=base×10+1），校验签名指纹、ABI 纯净性与版本递增，Release 说明只显示当前版本并保留最近 3 个；② 迁移应用内更新：新增原生 `AppUpdateManager`（无 androidx 依赖）、`UpdateFileProvider` 与 `REQUEST_INSTALL_PACKAGES` 权限，基于 GitHub Releases 按 ABI 选包、走 `https://gh-proxy.com` 镜像、支持断点续传与失败重试、安装前校验包名与 versionCode，启动后自动限频检查、遥控菜单键手动检查；③ 注意包名由 `com.local.ktv` 变为 `org.jmwpower.duojuktv`，为独立应用，升级安装前需卸载旧版麦动 KTV。
 
 ## 原版 0.3.1 改动说明
 

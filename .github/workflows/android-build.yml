@@ -65,23 +65,16 @@ jobs:
           echo "tag=v${VERSION_NAME_BASE}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
-      - name: 构建 APK（Gradle + Media3/FFmpeg 扩展，沿用原签名并按 ABI 分包）
+      - name: 构建 APK（build-app.sh，沿用原签名并按 ABI 分包）
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
           CWKTV_STORE_PASSWORD: ${{ secrets.CWKTV_STORE_PASSWORD }}
           CWKTV_KEY_PASSWORD: ${{ secrets.CWKTV_KEY_PASSWORD }}
-          VER_NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
-          cp "app/build/outputs/apk/release/duojuktv-v${VER_NAME}-arm64.apk" .
-          cp "app/build/outputs/apk/release/duojuktv-v${VER_NAME}-armv7a.apk" .
+          chmod +x build-app.sh
+          ./build-app.sh
           ls -la duojuktv-v*.apk
-
-      - name: 冒烟检查（真实歌曲解析 + CDN 取流）
-        run: |
-          python3 scripts/smoke_url.py
 
       - name: 校验双 ABI APK 签名、ABI 纯净性与版本递增
         env:

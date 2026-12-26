@@ -86,7 +86,6 @@ final class Core {
 
     static final class Song {
         String number = "", name = "", singer = "", lang = "", type = "", url = "";
-        String path = "", diskId = "", prefix = "";
         int hot;
         JSONObject json() {
             JSONObject o = new JSONObject();
@@ -162,7 +161,6 @@ final class Core {
             if (db != null) try { db.close(); } catch (Exception ignored) {}
             db = d; dbPath = f.getAbsolutePath(); songTable = table; loadCols();
             resetCaches();
-            logCatalogDiag();
             prefs().edit().putString("dbPath", dbPath).putBoolean("dbReset", false).apply();
             return true;
         } catch (Exception e) { return false; }
@@ -266,75 +264,6 @@ final class Core {
         for (String n : names) if (cols.containsKey(n)) return "\"" + cols.get(n) + "\"";
         return null;
     }
-
-    /** 打开曲库时记录真实表结构与编号样本到诊断日志，便于定位「编号不是数字」类问题。 */
-    private static void logCatalogDiag() {
-        try {
-            StringBuilder sb = new StringBuilder("曲库自检: 表=").append(songTable)
-                .append(" 列=[").append(String.join(",", cols.keySet())).append("]");
-            String cNum = col("number", "id", "song_id", "code");
-            String cName = col("name", "title", "song_name");
-            sb.append(" 编号列=").append(cNum == null ? "无" : cNum.replace("\"", ""))
-              .append(" 歌名列=").append(cName == null ? "无" : cName.replace("\"", ""));
-            String cPath = col("path"), cDisk = col("disk_id"), cPrefix = col("filename_prefix");
-            String cFn = col("filename");
-            String sel = (cNum == null ? "rowid" : cNum) + " AS n," + (cName == null ? "''" : cName) + " AS t"
-                + "," + (cPath == null ? "''" : cPath) + " AS pa"
-                + "," + (cDisk == null ? "''" : cDisk) + " AS di"
-                + "," + (cPrefix == null ? "''" : cPrefix) + " AS pr"
-                + "," + (cFn == null ? "''" : cFn) + " AS fn";
-            Cursor c = db.rawQuery("SELECT " + sel + " FROM \"" + songTable.replace("\"", "") + "\" LIMIT 5", null);
-            sb.append(" 样本=[");
-            while (c.moveToNext()) {
-                String n = str(c, 0), t = str(c, 1);
-                sb.append("{编号=").append(n).append(",歌名=").append(t)
-                  .append(",可解析=").append(builtinNumberOf(n) >= 0)
-                  .append(",path=").append(str(c, 2))
-                  .append(",disk=").append(str(c, 3))
-                  .append(",prefix=").append(str(c, 4))
-                  .append(",filename=").append(str(c, 5)).append("}");
-            }
-            c.close();
-            sb.append("]");
-            KtvLog.d(sb.toString());
-            // 列出候选媒体目录中是否存在 .ts/.ls 文件，帮助定位本地曲库文件位置
-            for (File base : localDirs()) {
-                File[] top = base.listFiles();
-                if (top == null) continue;
-                int media = 0; String sample = "";
-                for (File f : top) {
-                    if (f.isFile()) {
-                        String nm = f.getName().toLowerCase(Locale.ROOT);
-                        if (nm.endsWith(".ts") || nm.endsWith(".ls") || nm.endsWith(".mkv") || nm.endsWith(".mp4")) {
-                            media++; if (sample.isEmpty()) sample = f.getName();
-                        }
-                    }
-                }
-                if (media > 0) KtvLog.d("媒体目录探测: " + base.getAbsolutePath() + " 根层媒体文件=" + media + " 例=" + sample);
-            }
-        } catch (Throwable t) {
-            KtvLog.d("曲库自检异常: " + t);
-        }
-    }
-
-    /** 供诊断面板显示当前曲库编号识别情况的一行摘要。 */
-    static String catalogDiagLine() {
-        try {
-            String cNum = col("number", "id", "song_id", "code");
-            String sample = "";
-            Cursor c = db == null ? null : db.rawQuery(
-                "SELECT " + (cNum == null ? "rowid" : cNum) + " FROM \"" + songTable.replace("\"", "") + "\" LIMIT 3", null);
-            if (c != null) {
-                StringBuilder sb = new StringBuilder();
-                while (c.moveToNext()) { if (sb.length() > 0) sb.append("/"); sb.append(str(c, 0)); }
-                c.close();
-                sample = sb.toString();
-            }
-            String first = sample.split("/").length > 0 ? sample.split("/")[0] : "";
-            return "曲库=" + songTable + "｜编号列=" + (cNum == null ? "无" : cNum.replace("\"", ""))
-                + "｜样本=" + sample + "｜可解析=" + (builtinNumberOf(first) >= 0);
-        } catch (Throwable t) { return "曲库自检异常：" + t.getMessage(); }
-    }
     static synchronized String rescanDb() {
         if (db != null) { try { db.close(); } catch (Exception ignored) {} db = null; }
         prefs().edit().putBoolean("dbReset", false).apply();
@@ -368,19 +297,11 @@ final class Core {
         String cHot = col("temperature", "hot", "play_count", "count");
         List<String> urlCols = new ArrayList<>();
         for (String n : URL_COLS) { String c = col(n); if (c != null) urlCols.add(c); }
-        String cPath = col("path"), cDisk = col("disk_id"), cPrefix = col("filename_prefix");
         String sel = (cNum == null ? "rowid" : cNum) + " AS n," + (cName == null ? "''" : cName) + " AS t,"
             + (cSinger == null ? "''" : cSinger) + " AS s," + (cLang == null ? "''" : cLang) + " AS l,"
             + (cType == null ? "''" : cType) + " AS y," + (cHot == null ? "0" : cHot) + " AS h";
         for (int i = 0; i < urlCols.size(); i++) sel += "," + urlCols.get(i) + " AS u" + i;
         if (urlCols.isEmpty()) sel += ",'' AS u0";
-        int urlBase = 6, extra = urlCols.isEmpty() ? 1 : urlCols.size();
-        int idxPath = cPath == null ? -1 : urlBase + extra;
-        int idxDisk = cDisk == null ? -1 : idxPath + (cPath == null ? 0 : 1);
-        int idxPrefix = cPrefix == null ? -1 : idxDisk + (cDisk == null ? 0 : 1);
-        if (cPath != null) sel += "," + cPath + " AS p";
-        if (cDisk != null) sel += "," + cDisk + " AS d";
-        if (cPrefix != null) sel += "," + cPrefix + " AS f";
         String w = andBase(where);
         String sql = "SELECT " + sel + " FROM \"" + songTable.replace("\"", "") + "\""
             + (w.isEmpty() ? "" : " WHERE " + w)
@@ -394,13 +315,10 @@ final class Core {
                 s.lang = langName(str(c, 3)); s.type = str(c, 4);
                 try { s.hot = c.getInt(5); } catch (Exception ignored) {}
                 s.url = "";
-                for (int i = 6; i < urlBase + extra; i++) {
+                for (int i = 6; i < c.getColumnCount(); i++) {
                     String v = str(c, i);
                     if (!v.isEmpty()) { s.url = v; break; }
                 }
-                if (idxPath >= 0) s.path = str(c, idxPath);
-                if (idxDisk >= 0) s.diskId = str(c, idxDisk);
-                if (idxPrefix >= 0) s.prefix = str(c, idxPrefix);
                 if (!s.name.isEmpty()) out.add(s);
             }
             c.close();
@@ -632,35 +550,6 @@ final class Core {
         String where = langWhere(lang, args);
         return query(where, args.toArray(new String[0]), hotOrder(), limit, offset);
     }
-
-    /** 首字母 + 语种筛选（排行榜快速定位，避免翻数百页）。 */
-    private static String initialWhere(String lang, String initial, List<String> args) {
-        List<String> parts = new ArrayList<>();
-        String acro = col("acronym", "pinyin", "initial", "py");
-        if (acro != null && initial != null && !initial.trim().isEmpty()) {
-            parts.add("UPPER(" + acro + ") LIKE ? ESCAPE '\\'");
-            args.add(initial.trim().toUpperCase(Locale.ROOT).replace("\\", "\\\\").replace("%", "\\%") + "%");
-        }
-        String lw = langWhere(lang == null ? "" : lang, args);
-        if (!lw.isEmpty()) parts.add("(" + lw + ")");
-        return String.join(" AND ", parts);
-    }
-
-    static List<Song> byInitial(String lang, String initial, int limit, int offset) {
-        List<String> args = new ArrayList<>();
-        String where = initialWhere(lang, initial, args);
-        if (where.isEmpty()) return hot(limit, offset);
-        return query(where, args.toArray(new String[0]), hotOrder(), limit, offset);
-    }
-
-    static long countInitial(String lang, String initial) {
-        List<String> args = new ArrayList<>();
-        String where = initialWhere(lang, initial, args);
-        if (where.isEmpty()) return songCount();
-        return countWhere(where, args.toArray(new String[0]));
-    }
-
-    static boolean hasAcronym() { return col("acronym", "pinyin", "initial", "py") != null; }
     private static boolean hasTable(String name) {
         try {
             Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE", new String[]{name});
@@ -1376,48 +1265,10 @@ final class Core {
             File f = new File(base, p);
             if (f.isFile()) return "file://" + f.getAbsolutePath();
         }
-        // 本地文件型曲库（如 songs 表）：url/path 常是裸文件名（7352627.ts / 7570216.ls），
-        // 真实文件需结合 disk_id / path / filename_prefix 拼出或按文件名在存储中定位。
-        String fn = new File(p).getName();
-        List<String> cands = new ArrayList<>();
-        if (s.path != null && !s.path.trim().isEmpty()) cands.add(s.path.trim().replace("\\", "/"));
-        if (s.prefix != null && !s.prefix.trim().isEmpty()) cands.add(s.prefix.trim().replace("\\", "/") + "/" + fn);
-        if (s.diskId != null && !s.diskId.trim().isEmpty()) {
-            String d = s.diskId.trim().replace("\\", "/");
-            cands.add(d + "/" + fn);
-            if (s.path != null && !s.path.trim().isEmpty()) cands.add(d + "/" + s.path.trim().replace("\\", "/"));
-        }
-        for (File base : localDirs()) {
-            for (String c : cands) {
-                File f = new File(base, c);
-                if (f.isFile() && f.length() > 0) return "file://" + f.getAbsolutePath();
-            }
-        }
         String local = findLocalFile(s);
         if (!local.isEmpty()) return local;
-        // 按文件名在存储根（含外接盘）定向递归查找，结果缓存，避免逐首全盘扫描
-        if (!fn.isEmpty()) {
-            String hit = findByNameCached(fn);
-            if (!hit.isEmpty()) return hit;
-        }
-        if (p.startsWith("/") && (p.contains(".mkv") || p.contains(".mp4") || p.contains(".mp3") || p.contains(".ts"))) return "file://" + p;
+        if (p.startsWith("/") && (p.contains(".mkv") || p.contains(".mp4") || p.contains(".mp3"))) return "file://" + p;
         return "";
-    }
-    /** 文件名 -> 完整路径缓存（空串表示已搜索但未找到，避免反复扫盘）。 */
-    private static final Map<String, String> LOCAL_NAME_CACHE = new ConcurrentHashMap<>();
-    private static int localScanBudget;
-    private static String findByNameCached(final String fileName) {
-        String c = LOCAL_NAME_CACHE.get(fileName);
-        if (c != null) return c.isEmpty() ? "" : c;
-        String hit = "";
-        localScanBudget = 40000;
-        for (File root : localDirs()) {
-            if (localScanBudget <= 0) break;
-            hit = findInDir(root, Collections.singleton(fileName), 3);
-            if (!hit.isEmpty()) break;
-        }
-        LOCAL_NAME_CACHE.put(fileName, hit);
-        return hit;
     }
     static List<File> localDirs() {
         LinkedHashMap<String, File> dirs = new LinkedHashMap<>();
@@ -1428,16 +1279,6 @@ final class Core {
             "/storage/emulated/0/Movies/ktv", "/storage/emulated/0/KTV",
             "/storage/emulated/0/Download", "/storage/emulated/0"};
         for (String d : common) dirs.put(d, new File(d));
-        // 外接 U 盘 / SD 卡通常挂载在 /storage/XXXX-XXXX 或 /mnt 下，本地 KTV 曲库媒体文件常在此
-        File[] vols = new File("/storage").listFiles();
-        if (vols != null) for (File v : vols) {
-            String n = v.getName();
-            if (!n.equals("emulated") && !n.equals("self") && v.isDirectory()) dirs.put(v.getAbsolutePath(), v);
-        }
-        File[] mnts = new File("/mnt").listFiles();
-        if (mnts != null) for (File v : mnts) {
-            if (v.isDirectory() && !v.getName().equals("sdcard")) dirs.put(v.getAbsolutePath(), v);
-        }
         dirs.put("files", ctx().getFilesDir());
         dirs.put("filesktv", new File(ctx().getFilesDir(), "ktv"));
         return new ArrayList<>(dirs.values());
@@ -1466,44 +1307,23 @@ final class Core {
         return "";
     }
     private static String findInDir(File dir, Set<String> names, int depth) {
-        if (dir == null || depth < 0 || !dir.isDirectory() || localScanBudget <= 0) return "";
+        if (dir == null || depth < 0 || !dir.isDirectory()) return "";
         File[] list = null;
         try { list = dir.listFiles(); } catch (Exception ignored) {}
         if (list == null) return "";
-        for (File f : list) {
-            if (--localScanBudget <= 0) break;
-            if (f.isFile() && names.contains(f.getName()) && f.length() > 0)
-                return "file://" + f.getAbsolutePath();
-        }
-        for (File f : list) if (f.isDirectory() && !f.getName().startsWith(".") && localScanBudget > 0) {
+        for (File f : list) if (f.isFile() && names.contains(f.getName()) && f.length() > 0)
+            return "file://" + f.getAbsolutePath();
+        for (File f : list) if (f.isDirectory() && !f.getName().startsWith(".")) {
             String hit = findInDir(f, names, depth - 1);
             if (!hit.isEmpty()) return hit;
         }
         return "";
     }
-    static long builtinNumber(Song s) {
-        return builtinNumberOf(s == null ? "" : s.number);
-    }
-    /** 兼容纯数字编号，以及带固定前后缀的单段数字编号（如 HD_10012544、10012544-HD）。 */
-    static long builtinNumberOf(String number) {
-        if (number == null) return -1;
-        String raw = number.trim();
-        if (raw.isEmpty()) return -1;
+    private static long builtinNumber(Song s) {
         try {
-            long n = Long.parseLong(raw);
+            long n = Long.parseLong(s == null || s.number == null ? "" : s.number.trim());
             return n >= 0 ? n : -1;
-        } catch (Exception ignored) {}
-        // REAL 列导出的 "10012544.0" 形态
-        Matcher dec = Pattern.compile("^([0-9]+)\\.0+$").matcher(raw);
-        if (dec.matches()) {
-            try { long n = Long.parseLong(dec.group(1)); return n >= 0 ? n : -1; }
-            catch (Exception ignored) {}
-        }
-        Matcher m = Pattern.compile("^[^0-9]*([0-9]{5,12})[^0-9]*$").matcher(raw);
-        if (m.find()) {
-            try { return Long.parseLong(m.group(1)); } catch (Exception ignored) {}
-        }
-        return -1;
+        } catch (Exception e) { return -1; }
     }
     static boolean hasResolver() { return true; }
     static boolean canPlay(Song s) { return builtinNumber(s) >= 0 || !directUrl(s).isEmpty(); }
@@ -1632,66 +1452,6 @@ final class Core {
         Matcher m = JSON_DATA.matcher(src);
         return m.find() ? junescape(m.group(1)) : "";
     }
-    private static final java.util.concurrent.ExecutorService URL_WARM_POOL =
-        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "ktv-url-warm");
-            t.setDaemon(true);
-            return t;
-        });
-    private static final java.util.Set<String> URL_WARM_SCHEDULED = new java.util.HashSet<>();
-
-    /** 预解析队列靠前歌曲的播放地址到 URL_CACHE，降低轮到时 auth_key 过期或解析慢导致的失败。 */
-    static void warmPlayUrls(final List<Song> songs) {
-        if (songs == null || songs.isEmpty()) return;
-        try {
-            URL_WARM_POOL.execute(() -> {
-                for (Song s : songs) {
-                    if (s == null) continue;
-                    long num = builtinNumber(s);
-                    if (num < 0) continue;
-                    synchronized (URL_CACHE) { if (URL_CACHE.containsKey(num)) continue; }
-                    synchronized (URL_WARM_SCHEDULED) { if (!URL_WARM_SCHEDULED.add(String.valueOf(num))) continue; }
-                    try { builtinPlayUrl(num); } catch (Throwable ignored) {
-                    } finally {
-                        synchronized (URL_WARM_SCHEDULED) { URL_WARM_SCHEDULED.remove(String.valueOf(num)); }
-                    }
-                }
-            });
-        } catch (Throwable ignored) {}
-    }
-
-    /** 预热当前已点队列的前几首播放地址（在起播后后台调用，不阻塞 UI）。 */
-    static void warmUpcomingQueue() {
-        List<Song> snap;
-        synchronized (Core.class) { snap = new ArrayList<>(queue); }
-        warmPlayUrls(snap.subList(0, Math.min(4, snap.size())));
-    }
-
-    /** 手动重试当前歌曲时清空 URL 缓存，强制重新解析。 */
-    static void invalidatePlayUrl(Song s) {
-        if (s == null) return;
-        long num = builtinNumber(s);
-        if (num < 0) return;
-        synchronized (URL_CACHE) {
-            URL_CACHE.remove(num);
-            URL_CACHE_EXP.remove(num);
-        }
-    }
-
-    /** auth_key 过期（HTTP 403）时强制重新解析播放地址。 */
-    static String refreshPlayUrl(Song s) throws Exception {
-        if (s == null) return "";
-        long num = builtinNumber(s);
-        if (num >= 0) {
-            synchronized (URL_CACHE) {
-                URL_CACHE.remove(num);
-                URL_CACHE_EXP.remove(num);
-            }
-            return builtinPlayUrl(num);
-        }
-        return resolveRemoteUrl(s);
-    }
-
     static String builtinPlayUrl(long num) throws Exception {
         long now = System.currentTimeMillis();
         synchronized (URL_CACHE) {

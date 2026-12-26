@@ -1,0 +1,93 @@
+plugins {
+    id 'com.android.application'
+}
+
+def verProps = new Properties()
+file("${rootProject.projectDir}/version.txt").withInputStream { verProps.load(it) }
+def versionNameBase = verProps.getProperty('VERSION_NAME_BASE', '0.3.5')
+def versionCodeBase = (verProps.getProperty('VERSION_CODE', '512') as Integer)
+def runNo = (System.getenv('GITHUB_RUN_NUMBER') ?: '0') as Integer
+def codeTotal = versionCodeBase + runNo
+
+android {
+    namespace 'org.jmwpower.duojuktv'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'org.jmwpower.duojuktv'
+        minSdk 26
+        targetSdk 35
+        versionCode codeTotal
+        versionName versionNameBase
+        multiDexEnabled false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    signingConfigs {
+        release {
+            def ks = file("${rootProject.projectDir}/signing/kj.keystore")
+            if (ks.exists()) {
+                storeFile ks
+                storePassword System.getenv('CWKTV_STORE_PASSWORD') ?: 'duojuktv2026'
+                keyAlias 'duojuktv'
+                keyPassword System.getenv('CWKTV_KEY_PASSWORD') ?: 'duojuktv2026'
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a'
+            universalApk false
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'src/main/AndroidManifest.xml'
+            java.srcDirs = ['src/main/java']
+            res.srcDirs = ['src/main/res']
+            assets.srcDirs = ['src/main/assets']
+        }
+    }
+
+    applicationVariants.all { variant ->
+        variant.outputs.each { output ->
+            def abi = output.filters.find { it.filterType == 'ABI' }?.identifier
+            def abiCode = (abi == 'arm64-v8a') ? 2 : 1
+            output.versionCodeOverride = codeTotal * 10 + abiCode
+            def tag = (abi == 'arm64-v8a') ? 'arm64' : 'armv7a'
+            output.outputFileName = "duojuktv-v${versionNameBase}-${tag}.apk"
+        }
+    }
+
+    packagingOptions {
+        resources {
+            excludes += ['META-INF/*.kotlin_module', 'META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*']
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    implementation files('libs/media3-decoder-ffmpeg.aar')
+    implementation files("${rootProject.projectDir}/deps/core-3.5.3.jar")
+    implementation files("${rootProject.projectDir}/deps/gson-2.13.2.jar")
+}

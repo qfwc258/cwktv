@@ -154,19 +154,7 @@ final class KtvPage implements ModulePage {
     private android.media.AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus;
     private boolean resumeAfterFocusGain;
-    private boolean audioIssueLogged;
-    private long lastAudioHealAt;
-    private int silentAudioChecks;
     private boolean streamVolumeHealed;
-    private int[] currentAudioPlan;
-    private int audioTier;
-    private int audioTriedMask;
-    private boolean audioGivenUp;
-    private boolean audioFallbackStarted;
-    private int audioSelectRetries;
-    private final LinkedHashMap<String, int[]> audioPlanCache = new LinkedHashMap<String, int[]>(16, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String, int[]> eldest) { return size() > 24; }
-    };
     private Surface videoSurface;
     private boolean prepared;
     private boolean startWhenPrepared;
@@ -3753,7 +3741,6 @@ final class KtvPage implements ModulePage {
     private void updateProgress() {
         if (!pageActive) return;
         if (switchToQueuedIfPublic()) return;
-        if (healAudioIfNeeded()) return;
         if (player != null) {
             long d = durationSafe();
             long p = positionSafe();
@@ -3812,11 +3799,6 @@ final class KtvPage implements ModulePage {
                 Core.playing = false;
                 handlePlayerError("播放失败（" + what + "/" + extra + "）");
             }
-            public void onAudioSidecarError(String reason) {
-                if (mp != player) return;
-                KtvLog.d("sidecar error song=" + (Core.current == null ? "" : Core.current.name) + " " + reason);
-                ui.post(() -> { if (mp == player && pageActive && activePage == KtvPage.this) recoverAudioSidecar(reason); });
-            }
         });
     }
 
@@ -3854,9 +3836,6 @@ final class KtvPage implements ModulePage {
             } catch (Exception ignored) {}
         }
         applyVocal();
-        // 探测可能早于 prepared 完成，这里补一次决策：需要侧车的音轨在起播前即挂上，
-        // 不会再出现「探测已判 MP2 却因当时未 prepared 而漏挂」的窗口。
-        onAudioPlanReady(currentAudioPlan);
         if (startWhenPrepared) {
             if (pageActive && activePage == this) {
                 requestAudioFocus();
@@ -4078,15 +4057,6 @@ final class KtvPage implements ModulePage {
         startingPlayback = true;
         startWhenPrepared = false;
         pendingSeekMs = -1;
-        silentAudioChecks = 0;
-        lastAudioHealAt = 0;
-        audioIssueLogged = false;
-        audioSelectRetries = 0;
-        audioTier = 0;
-        audioTriedMask = 0;
-        audioGivenUp = false;
-        audioFallbackStarted = false;
-        currentAudioPlan = null;
         if (player != null) { try { player.pause(); } catch (Exception ignored) {} }
         prepared = false;
         Core.playing = false;
@@ -4138,15 +4108,6 @@ final class KtvPage implements ModulePage {
                         handlePlayerError("播放器启动失败：" + e.getMessage());
                     }
                 });
-                // 音轨探测放到后台，不挡画面起播；结果回来后再决定要不要挂音频侧车
-                final int[] plan = probeAudioPlan(u);
-                KtvLog.d("probe key=" + s.number + "|" + s.name + " plan=" + Arrays.toString(plan));
-                if (plan != null) {
-                    ui.post(() -> {
-                        if (token != playToken || destroyed) return;
-                        onAudioPlanReady(plan);
-                    });
-                }
             } catch (Exception e) {
                 ui.post(() -> {
                     if (token != playToken) return;
@@ -4157,292 +4118,16 @@ final class KtvPage implements ModulePage {
         }).start();
     }
 
-    /** 逐条音轨识别编码：0=主播放器自己解，1=MPEG 软解侧车，2=系统解码器侧车。 */
-    private int[] probeAudioPlan(String url) {
-        if (url == null || url.isEmpty()) return null;
-        synchronized (audioPlanCache) {
-            int[] cached = audioPlanCache.get(url);
-            if (cached != null) return cached;
-        }
-        int[] plan = null;
-        android.media.MediaExtractor ex = new android.media.MediaExtractor();
-        try {
-            if (url.startsWith("http://") || url.startsWith("https://")) {
-                java.util.HashMap<String, String> headers = new java.util.HashMap<>();
-                headers.put("User-Agent", "okhttp/3.8.0");
-                ex.setDataSource(ctx, Uri.parse(url), headers);
-            } else {
-                String path = url.startsWith("file://") ? Uri.parse(url).getPath() : url;
-                if (path == null || path.isEmpty()) return null;
-                ex.setDataSource(path);
-            }
-            int count = ex.getTrackCount();
-            List<Integer> audios = new ArrayList<>();
-            List<String> mimes = new ArrayList<>();
-            for (int i = 0; i < count; i++) {
-                String mime = null;
-                try {
-                    android.media.MediaFormat f = ex.getTrackFormat(i);
-                    mime = f == null ? null : f.getString(android.media.MediaFormat.KEY_MIME);
-                } catch (Throwable ignored) {}
-                String m = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
-                if (m.startsWith("audio/")) { audios.add(i); mimes.add(m); }
-            }
-            plan = new int[audios.size()];
-            for (int j = 0; j < audios.size(); j++) {
-                String m = mimes.get(j);
-                int layer = 0;
-                try { layer = sniffMpegLayer(ex, audios.get(j)); } catch (Throwable ignored) {}
-                plan[j] = decideSidecarKind(m, layer);
-                KtvLog.d("audio track ord=" + j + " mime=" + m + " layer=" + layer + " sidecar=" + plan[j]);
-            }
-        } catch (Throwable t) {
-            KtvLog.d("audio probe fail " + t);
-            plan = null;
-        } finally {
-            try { ex.release(); } catch (Throwable ignored) {}
-        }
-        if (plan != null) {
-            synchronized (audioPlanCache) { audioPlanCache.put(url, plan); }
-        }
-        return plan;
-    }
-
-    private static int decideSidecarKind(String mime, int layer) {
-        String m = mime == null ? "" : mime;
-        if (m.contains("mp4a") || m.contains("aac")) return KtvPlayer.SIDECAR_NONE;  // IJK 自带 AAC
-        if (m.contains("flac")) return KtvPlayer.SIDECAR_NONE;                        // IJK 自带 FLAC
-        if (m.contains("mpeg") || m.contains("mp3") || m.contains("mp2") || m.contains("mp1") || m.isEmpty()) {
-            if (layer == 3) return KtvPlayer.SIDECAR_NONE;                            // MP3（Layer III）IJK 能解
-            if (layer == 1 || layer == 2) return KtvPlayer.SIDECAR_MPEG;              // MP1/MP2 交给 JLayer
-            if (m.contains("l3")) return KtvPlayer.SIDECAR_NONE;
-            if (m.contains("mp2") || m.contains("mp1") || m.contains("l1") || m.contains("l2")) return KtvPlayer.SIDECAR_MPEG;
-            if (m.contains("mpeg") || m.isEmpty()) return KtvPlayer.SIDECAR_MPEG;     // 分不出层时 JLayer 三层都能解
-            return KtvPlayer.SIDECAR_NONE;
-        }
-        // 其它编码（AC3/EAC3/DTS/Opus/Vorbis/WMA/PCM…）交给系统解码器兜底
-        return KtvPlayer.SIDECAR_CODEC;
-    }
-
-    /** 探测结果回来：需要侧车就挂上（主播放器已经在放画面了）。 */
-    private void onAudioPlanReady(int[] plan) {
-        currentAudioPlan = plan;
-        if (destroyed || player == null || audioGivenUp || audioTier != 0) return;
-        if (plan == null || plan.length == 0) return;
-        // 探测可能早于 prepared 完成，此时起始位置/时长都不可靠、muteMain 也会被
-        // onPlayerPrepared 的 applyVolume 覆盖；等 prepared 后由 onPlayerPrepared 补调本方法。
-        if (!prepared) return;
-        int ord = currentAudioOrdinal();
-        int kind = plan[Math.max(0, Math.min(ord, plan.length - 1))];
-        if (kind == KtvPlayer.SIDECAR_NONE) return;
-        // 探测已逐轨识别真实编码（MP1/MP2→JLayer 软解，AC3/DTS 等→系统解码器），
-        // 直接挂侧车并静音主播放器，不再凭 IJK 的 codec 描述字符串猜测能否解码。
-        // 该字符串只是音轨描述、非空不代表有解码器，正是此前 MP2 无声的根源。
-        startAudioTier(kind);
-    }
-
-    /** 真正挂上某一种音频兜底（1=MPEG 软解，2=系统解码器）。 */
-    private boolean startAudioTier(int kind) {
-        if (destroyed || player == null || audioGivenUp) return false;
-        if (kind != KtvPlayer.SIDECAR_MPEG && kind != KtvPlayer.SIDECAR_CODEC) return false;
-        if (kind == KtvPlayer.SIDECAR_MPEG) audioTriedMask |= 1; else audioTriedMask |= 2;
-        int ord = currentAudioOrdinal();
-        boolean ok = player.startSidecar(ctx, ord, kind, isPlayingSafe());
-        if (!ok) return false;
-        audioTier = kind;
-        KtvLog.d("audio tier start kind=" + kind + " ord=" + ord + " song=" + (Core.current == null ? "" : Core.current.name));
-        setStatus("音轨解码中：" + (Core.current == null ? "" : Core.current.name));
-        refreshNow();
-        return true;
-    }
-
-    /** 从音轨起始的原始采样里找 MPEG 音频帧头，返回层号 1/2/3，找不到返回 0。 */
-    private static int sniffMpegLayer(android.media.MediaExtractor ex, int track) {
-        try {
-            ex.selectTrack(track);
-            try { ex.seekTo(0, android.media.MediaExtractor.SEEK_TO_CLOSEST_SYNC); } catch (Throwable ignored) {}
-            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(65536);
-            byte[] data = new byte[4096];
-            int total = 0;
-            for (int n = 0; n < 16 && total < data.length; n++) {
-                buf.clear();
-                int size;
-                try { size = ex.readSampleData(buf, 0); } catch (Throwable t) { break; }
-                if (size > 0) {
-                    buf.limit(size);
-                    int take = Math.min(size, data.length - total);
-                    buf.get(data, total, take);
-                    total += take;
-                }
-                try { if (!ex.advance()) break; } catch (Throwable t) { break; }
-            }
-            try { ex.unselectTrack(track); } catch (Throwable ignored) {}
-            for (int i = 0; i + 3 < total; i++) {
-                int b0 = data[i] & 0xFF, b1 = data[i + 1] & 0xFF, b2 = data[i + 2] & 0xFF;
-                if (b0 != 0xFF || (b1 & 0xE0) != 0xE0) continue;
-                int ver = (b1 >> 3) & 3;
-                int layerBits = (b1 >> 1) & 3;
-                int br = (b2 >> 4) & 0xF;
-                int sr = (b2 >> 2) & 3;
-                if (ver == 1 || layerBits == 0 || br == 0xF || sr == 3) continue;
-                int layerNum = 4 - layerBits;
-                if (hasNextMpegSync(data, i + 4, total, layerBits)) return layerNum;
-                return layerNum;
-            }
-        } catch (Throwable ignored) {}
-        return 0;
-    }
-
-    private static boolean hasNextMpegSync(byte[] data, int from, int total, int layerBits) {
-        int limit = Math.min(total - 3, from + 2048);
-        for (int i = Math.max(0, from); i < limit; i++) {
-            int b0 = data[i] & 0xFF, b1 = data[i + 1] & 0xFF, b2 = data[i + 2] & 0xFF;
-            if (b0 != 0xFF || (b1 & 0xE0) != 0xE0) continue;
-            int ver = (b1 >> 3) & 3;
-            int lb = (b1 >> 1) & 3;
-            int br = (b2 >> 4) & 0xF;
-            int sr = (b2 >> 2) & 3;
-            if (ver == 1 || lb != layerBits || br == 0xF || sr == 3) continue;
-            return true;
-        }
-        return false;
-    }
-
-    private int currentAudioOrdinal() {
-        int n = 0;
-        try { if (player != null) n = player.audioTrackCount(); } catch (Throwable ignored) {}
-        if (n <= 0 && currentAudioPlan != null) n = currentAudioPlan.length;
-        return n > 0 ? Math.max(0, Math.min(Core.vocalOriginal ? 0 : 1, n - 1)) : (Core.vocalOriginal ? 0 : 1);
-    }
-
     private void applyVocal() {
         if (player == null || !prepared) return;
         try {
             int n = player.audioTrackCount();
             // 单音轨也要显式选中，部分文件默认没有选中任何音轨，会出现有画面没声音。
             boolean ok = player.selectAudioTrack(Core.vocalOriginal);
-            if (n == 1 && !ok && !player.hasSidecar() && !Core.status.contains("单音轨")) {
+            if (n == 1 && !ok && !Core.status.contains("单音轨")) {
                 setStatus(Core.status + "（单音轨）");
             }
         } catch (Exception ignored) {}
-    }
-
-    private boolean healAudioIfNeeded() {
-        long now = System.currentTimeMillis();
-        if (now - lastAudioHealAt < 1200) return false;
-        lastAudioHealAt = now;
-        if (destroyed || player == null || !prepared || Core.current == null) return false;
-        if (!hasAudioFocus) requestAudioFocus();
-        ensureStreamVolumeOnce();
-        try {
-            if (player.hasSidecar()) {
-                // 侧车很久没有 PCM 输出（网络断了/解码卡死）→ 换一种方式或放弃，画面不停
-                if (player.sidecarStalled()) {
-                    KtvLog.d("sidecar stalled song=" + Core.current.name);
-                    recoverAudioSidecar("音频输出卡住");
-                }
-                return false;
-            }
-            if (audioGivenUp) return false;
-            int n = player.audioTrackCount();
-            if (n > 0 && player.selectedAudioTrackIndex() < 0 && audioSelectRetries < 3) {
-                // 默认没有选中任何音轨时最多补选三次；已选中就不再反复 selectTrack，
-                // 反复切换音轨会重置音频解码器，反而导致没声音/爆音。
-                audioSelectRetries++;
-                player.selectAudioTrack(Core.vocalOriginal);
-            }
-            if (player.isIjk() && !audioFallbackStarted && positionSafe() > 1500) {
-                boolean empty = false;
-                String codec = player.audioCodecInfo();
-                if (codec != null && !"?".equals(codec)) empty = codec.trim().isEmpty();
-                if (empty || n == 0) {
-                    audioFallbackStarted = true;
-                    KtvLog.d("ijk no audio decoder song=" + Core.current.name + " codec=" + codec + " tracks=" + n);
-                    startAudioFallback();
-                }
-            }
-        } catch (Throwable ignored) {}
-        return false;
-    }
-
-    /** 主播放器解不了音轨时启动兜底：先看探测结果，没有就后台扫原始流。 */
-    private void startAudioFallback() {
-        if (destroyed || player == null || audioGivenUp || audioTier != 0) return;
-        if (currentAudioPlan != null && currentAudioPlan.length > 0) {
-            int ord = currentAudioOrdinal();
-            int kind = currentAudioPlan[Math.max(0, Math.min(ord, currentAudioPlan.length - 1))];
-            if (kind != KtvPlayer.SIDECAR_NONE) {
-                if (startAudioTier(kind)) return;
-            }
-        }
-        final int token = playToken;
-        final String url = currentUrl;
-        new Thread(() -> {
-            int layer = probeRawMpeg(url);
-            ui.post(() -> {
-                if (token != playToken || destroyed || player == null || audioGivenUp || audioTier != 0) return;
-                if (!prepared) return;
-                if (layer > 0) {
-                    if (!startAudioTier(KtvPlayer.SIDECAR_MPEG)) recoverAudioSidecar("音频侧车启动失败");
-                } else {
-                    if (!startAudioTier(KtvPlayer.SIDECAR_CODEC)) recoverAudioSidecar("音频侧车启动失败");
-                }
-            });
-        }, "ktv-audio-probe").start();
-    }
-
-    /** 直接从原始字节流里找 MPEG 音频帧（不依赖系统解封装器），返回层号 1/2/3，找不到 0。 */
-    private int probeRawMpeg(String url) {
-        if (url == null || url.isEmpty()) return 0;
-        KtvMpegStream st = null;
-        try {
-            st = new KtvMpegStream(ctx, url);
-            byte[] buf = new byte[8192];
-            int n;
-            int frames = 0;
-            while (st.scannedBytes() < 1024 * 1024L && (n = st.read(buf, 0, buf.length)) > 0) {
-                frames += n;
-                if (st.layer() > 0 && frames > 2048) return st.layer();
-            }
-            return st.layer();
-        } catch (Throwable t) {
-            KtvLog.d("raw mpeg probe fail " + t);
-            return 0;
-        } finally {
-            try { if (st != null) st.close(); } catch (Throwable ignored) {}
-        }
-    }
-
-    /** 侧车出错/卡死后的恢复：换另一种解码方式试一次，都不行就只放画面，绝不跳歌/卡住。 */
-    private void recoverAudioSidecar(String why) {
-        if (destroyed || player == null || Core.current == null) return;
-        if (!pageActive || activePage != this) return;
-        KtvLog.d("audio sidecar recover why=" + why + " tier=" + audioTier + " tried=" + audioTriedMask
-            + " mainCodec=" + (player.isIjk() ? player.audioCodecInfo() : "exo"));
-        int next = 0;
-        if (audioTier == KtvPlayer.SIDECAR_MPEG && (audioTriedMask & 2) == 0) next = KtvPlayer.SIDECAR_CODEC;
-        else if (audioTier == KtvPlayer.SIDECAR_CODEC && (audioTriedMask & 1) == 0) next = KtvPlayer.SIDECAR_MPEG;
-        else if (audioTier == 0) {
-            if ((audioTriedMask & 1) == 0) next = KtvPlayer.SIDECAR_MPEG;
-            else if ((audioTriedMask & 2) == 0) next = KtvPlayer.SIDECAR_CODEC;
-        }
-        audioTier = 0;
-        if (next != 0 && startAudioTier(next)) {
-            setStatus("切换音轨解码方式：" + (Core.current == null ? "" : Core.current.name));
-            refreshNow();
-            return;
-        }
-        // 兜底都试过了：放弃音频，画面继续，绝不切歌
-        audioGivenUp = true;
-        player.stopSidecarAndUnmute();
-        if (!audioIssueLogged) {
-            audioIssueLogged = true;
-            String name = Core.current == null ? "" : Core.current.name;
-            KtvLog.d("audio unavailable, keep video song=" + name + " why=" + why);
-            toast("这首的音轨本机解不了，继续播放画面");
-        }
-        setStatus("音轨本机解不了（仅画面）：" + (Core.current == null ? "" : Core.current.name));
-        refreshNow();
     }
 
     private void ensureStreamVolumeOnce() {

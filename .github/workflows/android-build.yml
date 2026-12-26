@@ -58,26 +58,23 @@ jobs:
             esac
           done < version.txt
           : "${VERSION_NAME_BASE:=0.3.1}"
-          : "${VERSION_CODE:=310}"
+          : "${VERSION_CODE:=500}"
           CODE=$((VERSION_CODE + GITHUB_RUN_NUMBER))
           echo "name=$VERSION_NAME_BASE" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION_NAME_BASE}" >> "$GITHUB_OUTPUT"
           echo "版本: ${VERSION_NAME_BASE} (code ${CODE})"
 
-      - name: 构建 APK（Gradle，含 lintVitalRelease 闸门，沿用原签名并按 ABI 分包）
+      - name: 构建 APK（build-app.sh，沿用原签名并按 ABI 分包）
         env:
           VERSION_CODE: ${{ steps.ver.outputs.code }}
-          VERSION_NAME: ${{ steps.ver.outputs.name }}
           CWKTV_STORE_PASSWORD: ${{ secrets.CWKTV_STORE_PASSWORD }}
           CWKTV_KEY_PASSWORD: ${{ secrets.CWKTV_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          chmod +x gradlew
-          ./gradlew lintVitalRelease assembleRelease
-          cp app/build/outputs/apk/release/*-arm64.apk .
-          cp app/build/outputs/apk/release/*-armv7a.apk .
-          ls -la cwktv-v*.apk
+          chmod +x build-app.sh
+          ./build-app.sh
+          ls -la duojuktv-v*.apk
 
       - name: 校验双 ABI APK 签名、ABI 纯净性与版本递增
         env:
@@ -103,18 +100,13 @@ jobs:
             echo "-- versionCode: $code"
             [ "$code" = "$expect_ver" ] || { echo "versionCode 不匹配: $code != $expect_ver"; exit 1; }
           }
-          check_apk "cwktv-v${VER_NAME}-arm64.apk" "arm64-v8a" "$((VER_CODE * 10 + 2))"
-          check_apk "cwktv-v${VER_NAME}-armv7a.apk" "armeabi-v7a" "$((VER_CODE * 10 + 1))"
+          check_apk "duojuktv-v${VER_NAME}-arm64.apk" "arm64-v8a" "$((VER_CODE * 10 + 2))"
+          check_apk "duojuktv-v${VER_NAME}-armv7a.apk" "armeabi-v7a" "$((VER_CODE * 10 + 1))"
           # 与最近一次 Release 的真实 APK versionCode 比较，确保递增（升级安装不会因版本回退失败）
           CUR_ARM64=$((VER_CODE * 10 + 2))
           PREV_BODY="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' \
             | xargs -r -I{} gh release view {} --json body --jq '.body' || true)"
           PREV_ARM64="$(printf '%s\n' "$PREV_BODY" | sed -n 's/.*APK versionCode: arm64=\([0-9]*\).*/\1/p' | head -1 || true)"
-          if [ -z "$PREV_ARM64" ]; then
-            # 兼容旧版 Release 说明（只写了 base versionCode）
-            PREV_BASE="$(printf '%s\n' "$PREV_BODY" | sed -n 's/.*versionCode \([0-9]*\).*/\1/p' | head -1 || true)"
-            [ -n "$PREV_BASE" ] && PREV_ARM64=$((PREV_BASE * 10 + 2))
-          fi
           if [ -n "$PREV_ARM64" ]; then
             echo "-- 上次 Release arm64 versionCode: $PREV_ARM64 (本次 $CUR_ARM64)"
             [ "$CUR_ARM64" -gt "$PREV_ARM64" ] || { echo "versionCode 未递增: $CUR_ARM64 <= $PREV_ARM64"; exit 1; }
@@ -127,14 +119,14 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "麦动 KTV v${VER_NAME}（versionCode ${VER_CODE}，沿用 cwktv 原签名密钥自动构建）"
+            echo "多聚K歌 v${VER_NAME}（独立版，沿用 cwktv 原签名密钥自动构建）"
             echo "APK versionCode: arm64=$((VER_CODE * 10 + 2)), armv7a=$((VER_CODE * 10 + 1))"
             echo
             echo "本次构建：run #${{ github.run_number }}，提交 ${{ github.sha }}"
             echo
             echo "### 安装包（按 ABI 分别导出）"
-            echo "- cwktv-v${VER_NAME}-arm64.apk（arm64-v8a，64 位手机 / 电视）"
-            echo "- cwktv-v${VER_NAME}-armv7a.apk（armeabi-v7a，32 位老设备）"
+            echo "- duojuktv-v${VER_NAME}-arm64.apk（arm64-v8a，64 位手机 / 电视）"
+            echo "- duojuktv-v${VER_NAME}-armv7a.apk（armeabi-v7a，32 位老设备）"
             echo
             echo "### 本版改动"
             # 只输出当前版本对应的那一条更新说明，不再附带 README 中的全部历史版本条目。
@@ -155,9 +147,9 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            "cwktv-v${VER_NAME}-arm64.apk" \
-            "cwktv-v${VER_NAME}-armv7a.apk" \
-            --title "麦动 KTV v${VER_NAME}" \
+            "duojuktv-v${VER_NAME}-arm64.apk" \
+            "duojuktv-v${VER_NAME}-armv7a.apk" \
+            --title "多聚K歌 v${VER_NAME}" \
             --notes-file RELEASE_NOTES.txt \
             --latest
 

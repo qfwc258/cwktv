@@ -1,0 +1,17 @@
+{
+  "id": "org.jmwpower.duojuktv",
+  "name": "多聚K歌",
+  "description": "沉浸式全屏横屏 KTV：自己放歌曲库 db，系统文件选择器导入 db、本地 db 选择、直链字段/本地 MV 目录/解析模板播放、常驻视频窗、原唱伴唱、升降调/均衡器、扫码点歌全屏控制台、TV 遥控。",
+  "developer": "jmwpower",
+  "version": "0.2.29",
+  "versionCode": 229,
+  "sdk": 11,
+  "minSdk": 26,
+  "abi": "any",
+  "kind": "ui",
+  "entry": "org.jmwpower.duojuktv.KtvModule",
+  "icon": "assets/module-icon.png",
+  "desktopRoute": "home",
+  "homeRoute": "home",
+  "navigation": "immersive"
+}

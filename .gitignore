@@ -1,22 +1,5 @@
-.gradle/
-.idea/
-local.properties
-**/build/
-app/release/
-*.apk
-/*.png
-/*.xml
-/*.log
-/*.txt
-!version.txt
-.codex-*
-captures/
-**/captures/
-*.xml.bak
-# 曲库不再入库/发布到 Gitee(官方 Muse 同步), 整目录忽略
-database_publish/
-
-
-# Temp files
-.tmp_muse.db
-tools/__pycache__/
+build/
+duojuktv-v*.apk
+多聚K歌-v*.apk
+RELEASE_NOTES.txt
+*.log

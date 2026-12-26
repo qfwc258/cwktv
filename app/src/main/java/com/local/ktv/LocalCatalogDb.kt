@@ -407,24 +407,47 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun activePath(): String = dbPath
     fun isOpen(): Boolean = synchronized(this) { database?.isOpen == true }
 
-    /** 诊断页输出：真实表名、识别到的关键列、singer 表与字典表状态。 */
+    /** 诊断页输出：真实表名/全部原始列+类型、识别结果、实际首页查询 SQL 与报错、singer/字典表状态。 */
     fun diagSchema(): String = synchronized(this) {
         val db = database?.takeIf { it.isOpen } ?: return@synchronized "本地库未打开"
         buildString {
             append("文件：").append(dbPath).append("  歌曲表：").append(songTable)
-            append("\n  song 列：").append(cols.values.joinToString(", "))
+            append("\n  song 全部列(原名:类型)：").append(runCatching {
+                db.rawQuery("PRAGMA table_info(\"${songTable.replace("\"", "")}\")", null).use { c ->
+                    val list = ArrayList<String>()
+                    while (c.moveToNext()) list.add(c.getString(1) + ":" + c.getString(2))
+                    list.joinToString(", ")
+                }
+            }.getOrDefault("读取失败"))
             append("\n  识别：编号=").append(col("number", "id", "song_id", "code") ?: "rowid")
                 .append(" 歌名=").append(col("name", "title", "song_name") ?: "缺失")
                 .append(" 歌手=").append(col("singer_names", "singer", "singer_name", "artist") ?: "缺失")
                 .append(" 热度=").append(col("temperature", "hot", "play_count", "count", "local_heat") ?: "rowid")
                 .append(" 状态=").append(if (useStatus) "status=1" else "不过滤")
-            append("\n  首行样例：").append(runCatching {
-                val sql = "${selectSql()} LIMIT 1"
-                db.rawQuery(sql, null).use { c ->
-                    if (c.moveToFirst()) "编号=" + str(c, 0) + " 歌名=" + str(c, 1) + " 歌手=" + str(c, 2)
-                    else "无数据"
+            // 与首页完全一致地跑一次真实查询，把 SQL 与异常原样暴露，便于定位为何「有总数却无列表」。
+            val realSql = buildString {
+                append(selectSql())
+                val w = withStatus(null)
+                if (w.isNotEmpty()) append(" WHERE $w")
+                append(" ORDER BY ").append(orderByHot())
+                append(" LIMIT 3 OFFSET 0")
+            }
+            append("\n  首页查询SQL：").append(realSql)
+            append("\n  首页查询结果：").append(runCatching {
+                db.rawQuery(realSql, null).use { c ->
+                    var n = 0
+                    val samples = ArrayList<String>()
+                    while (c.moveToNext() && n < 3) {
+                        n++
+                        samples.add("编号=" + str(c, 0) + " 歌名=" + str(c, 1) + " 歌手=" + str(c, 2))
+                    }
+                    "命中行=$n" + (if (samples.isEmpty()) "" else " | " + samples.joinToString(" ; "))
                 }
-            }.getOrDefault("读取失败"))
+            }.getOrElse { "SQL异常：" + it.javaClass.simpleName + " " + it.message })
+            append("\n  status=1计数：").append(runCatching {
+                db.rawQuery("SELECT COUNT(*) FROM \"${songTable.replace("\"", "")}\" WHERE status=1", null)
+                    .use { c -> if (c.moveToFirst()) c.getInt(0).toString() else "?" }
+            }.getOrDefault("读失败"))
             append("\n  singer 表：").append(singerTable.ifEmpty { "未识别" })
                 .append(" 列：").append(singerCols.values.joinToString(", "))
             append("\n  字典表：song_language=").append(hasTable("song_language"))

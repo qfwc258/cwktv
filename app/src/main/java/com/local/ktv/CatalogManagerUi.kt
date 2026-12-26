@@ -124,6 +124,20 @@ object CatalogManagerUi {
         val catalogsHolder = info(context, "正在读取曲库列表…", DIM, 13f)
         box.addView(catalogsHolder)
 
+        // 内置真机曲库自检诊断：直接展示真实表名/全部列/首页查询 SQL 与命中数，
+        // 便于在不借助电脑的情况下，一眼定位「曲库有总数却无列表」的列差异。
+        box.addView(title(context, "曲库自检诊断（可长按复制）", 14f))
+        val diagHolder = info(context, "正在检测本地曲库表结构…", DIM, 11f).apply {
+            setTextIsSelectable(true)
+            setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(context, 10).toFloat()
+                setColor(Color.rgb(24, 16, 40))
+                setStroke(dp(context, 1), Color.rgb(96, 70, 130))
+            }
+        }
+        box.addView(diagHolder)
+
         box.addView(title(context, "曲库操作", 14f))
         // 操作项始终可点：真正的互斥由各处理器里的 catalogBusy()/beginCatalogSwitch() 校验并弹提示，
         // 避免弹窗打开时恰逢下载中、按钮被一次性禁用后永远点不了。
@@ -176,6 +190,13 @@ object CatalogManagerUi {
                         box.addView(row, insertAt.coerceAtLeast(0) + index, LinearLayout.LayoutParams(-1, -2))
                     }
                 }
+            }
+        }
+        // 诊断在 IO 线程执行，避免大库 PRAGMA/COUNT 卡住弹窗打开。
+        io.execute {
+            val diag = runCatching { CatalogRegistry.diagSchema() }.getOrDefault("诊断读取失败")
+            main.post {
+                if (dialogRef?.isShowing == true) diagHolder.text = diag
             }
         }
         return dialogRef!!

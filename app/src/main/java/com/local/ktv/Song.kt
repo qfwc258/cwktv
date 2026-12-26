@@ -36,6 +36,11 @@ class Song {
     @JvmField var oModeChannels: String? = null
     /** 歌曲所属曲库路径，供多库并用时精准解析播放直链。 */
     @JvmField var catalogPath: String? = null
+    /**
+     * 同名歌曲跨库合并时被挤掉的其他库版本（本地直链优先，其余作为兜底）。
+     * 首选取链/下载失败时按顺序切换；仅运行时使用，不参与 JSON 序列化。
+     */
+    @JvmField var fallbacks: MutableList<Song>? = null
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)

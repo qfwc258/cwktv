@@ -1340,6 +1340,19 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return query(where, args.toTypedArray().takeIf { it.isNotEmpty() }, orderByHot(), limit, offset)
     }
 
+    /** 主题歌单内按关键词检索的本地命中数（计数用，不拉全量列表数数）。 */
+    fun countSearchThemeSongs(theme: String, keyword: String?): Int {
+        val args = ArrayList<String>()
+        val cond = themeCondition(theme, args) ?: return 0
+        val q = keyword?.trim().orEmpty()
+        if (q.isEmpty()) return count(cond.ifEmpty { null }, args.toTypedArray().takeIf { it.isNotEmpty() })
+        val nameArgs = ArrayList<String>()
+        val nameCond = nameCondition(q, nameArgs)
+        args.addAll(nameArgs)
+        val where = listOf(cond, nameCond).filter(String::isNotEmpty).joinToString(" AND ")
+        return count(where, args.toTypedArray().takeIf { it.isNotEmpty() })
+    }
+
     /** 本地曲库贡献的主题歌单名（仅在库内确有匹配歌曲时生成卡片）。 */
     private val THEME_CARD_NAMES = arrayOf(
         "广场舞", "戏曲", "红歌", "民歌", "儿歌", "情歌", "摇滚", "古风", "怀旧", "DJ",

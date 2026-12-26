@@ -6771,9 +6771,15 @@ class MainActivity : AppCompatActivity() {
                     MiliLog.error(
                         "点歌编号=${song?.let(::extractTid)} 标题=${song?.title} 请求源=w.w345.my 状态=失败 详情=无法获取播放地址",
                     )
+                    val alt = CatalogRegistry.nextFallback(song)
                     main.post(Runnable {
                         hideDownloadProgress()
-                        toast("无法获取播放地址")
+                        if (alt != null) {
+                            toast("换音源重试：" + alt.title)
+                            play(alt)
+                        } else {
+                            toast("无法获取播放地址")
+                        }
                     })
                     return@Runnable
                 }
@@ -7159,6 +7165,21 @@ class MainActivity : AppCompatActivity() {
 
             override fun onDownloadFailed(song: Song, error: String) {
                 if (extraCallback != null) extraCallback.onDownloadFailed(song, error)
+                // 同名跨库兜底：首选版本取链/下载失败时，自动换成其他库的同名版本再试一次。
+                if (currentSong?.equals(song) == true) {
+                    val alt = CatalogRegistry.nextFallback(song)
+                    if (alt != null) {
+                        if (::stateDatabase.isInitialized) runCatching {
+                            stateIo.execute { stateDatabase.updateDownload(song, "failed", 0, error = error) }
+                        }
+                        main.post(Runnable {
+                            hideDownloadProgress()
+                            toast("换音源重试：" + alt.title)
+                            play(alt)
+                        })
+                        return
+                    }
+                }
                 if (::stateDatabase.isInitialized) runCatching {
                     stateIo.execute { stateDatabase.updateDownload(song, "failed", 0, error = error) }
                 }
@@ -8441,6 +8462,9 @@ class MainActivity : AppCompatActivity() {
     private var homeBannerSubViews = arrayOfNulls<TextView>(3)
     /** 三张推荐卡对应的真实主题分派信息（由 library.muse.fields().homeCards 生成） */
     private var homeBannerCards: List<CatalogHomeCard> = emptyList()
+    /** 本地曲库推荐卡：官方+本地并用时首页「本地推荐」入口行展示（官方 3 张保底不占位） */
+    private var homeLocalCards: List<CatalogHomeCard> = emptyList()
+    private var homeLocalRow: TextView? = null
     /** 首页快速入口副标题用到的真实字段文案（语种/榜单），随曲库切换刷新 */
     private var homeFieldLanguagesHint: String = "国语/粤语/外语"
     private var homeFieldRankHint: String = "按点播热度排序"
@@ -8713,6 +8737,7 @@ class MainActivity : AppCompatActivity() {
         homeBannerSubViews[0] = findViewById<TextView?>(R.id.home_banner_new_sub)
         homeBannerSubViews[1] = findViewById<TextView?>(R.id.home_banner_opera_sub)
         homeBannerSubViews[2] = findViewById<TextView?>(R.id.home_banner_dance_sub)
+        homeLocalRow = findViewById<TextView?>(R.id.home_local_row)
 
         // ===== 子页面外壳 =====
         textCurrentSongTip = findViewById<TextView?>(R.id.text_current_song_tip)
@@ -8768,6 +8793,10 @@ class MainActivity : AppCompatActivity() {
         }
         homeBannerDance?.apply {
             setOnClickListener { openHomeBannerTarget(2) }
+            TvFocusStyler.installAction(this)
+        }
+        homeLocalRow?.apply {
+            setOnClickListener { openHomeLocalCards() }
             TvFocusStyler.installAction(this)
         }
         // 原版始终保留同一个视频窗口，仅在首页、子页和全屏间调整边界。
@@ -8879,7 +8908,7 @@ class MainActivity : AppCompatActivity() {
             btnBottomGuess, btnBottomMobileOrder, btnBottomSettings, btnBottomExit, btnBack, btnPrevPage, btnNextPage,
             homeCardRank, homeCardSong, homeCardSinger, homeCardLocal, homeCardRegular,
             homeCardFavorite, homeCardCategory,
-            homeBannerNew, homeBannerOpera, homeBannerDance,
+            homeBannerNew, homeBannerOpera, homeBannerDance, homeLocalRow,
         ).forEach(::installPressFeedback)
         // 播放画面宿主是「表面型」View: 不能套焦点/按下填充,
         // 否则触摸一次就会用纯色层盖住整个播放画面(见 TvFocusStyler.suppressFill)。
@@ -9665,7 +9694,13 @@ class MainActivity : AppCompatActivity() {
         homeBannerOpera?.nextFocusDownId = R.id.home_banner_dance
         homeBannerDance?.nextFocusUpId = R.id.home_banner_opera
         homeBannerDance?.nextFocusLeftId = R.id.home_card_local
-        homeBannerDance?.nextFocusDownId = R.id.btn_bottom_exit
+        // 本地推荐入口行（默认隐藏；显示时最后一格海报的焦点下移到本地推荐行）
+        homeBannerDance?.nextFocusDownId =
+            if (homeLocalRow?.visibility == View.VISIBLE) R.id.home_local_row else R.id.btn_bottom_exit
+        homeLocalRow?.nextFocusUpId = R.id.home_banner_dance
+        homeLocalRow?.nextFocusDownId = R.id.btn_bottom_exit
+        homeLocalRow?.nextFocusLeftId = R.id.home_card_local
+        homeLocalRow?.nextFocusRightId = R.id.home_local_row
 
         btnBottomGuess?.nextFocusUpId = R.id.home_card_regular
         btnBottomGuess?.nextFocusRightId = R.id.btn_bottom_mobile_order
@@ -9675,7 +9710,8 @@ class MainActivity : AppCompatActivity() {
         btnBottomSettings?.nextFocusUpId = R.id.home_card_local
         btnBottomSettings?.nextFocusLeftId = R.id.btn_bottom_mobile_order
         btnBottomSettings?.nextFocusRightId = R.id.btn_bottom_exit
-        btnBottomExit?.nextFocusUpId = R.id.home_banner_dance
+        btnBottomExit?.nextFocusUpId =
+            if (homeLocalRow?.visibility == View.VISIBLE) R.id.home_local_row else R.id.home_banner_dance
         btnBottomExit?.nextFocusLeftId = R.id.btn_bottom_settings
         if (DeviceProfile.isPhone(this)) {
             // 手机端隐藏了「扫码点歌」，焦点直接跳过该按钮。
@@ -10068,11 +10104,36 @@ class MainActivity : AppCompatActivity() {
             loadHotSongs()
             return
         }
+        openHomeCard(card)
+    }
+
+    /** 按推荐卡（官方 3 张 / 本地推荐行）的 action 分派到榜单、标签组或关键词歌单。 */
+    private fun openHomeCard(card: CatalogHomeCard) {
         when (card.action) {
             "rank" -> loadHotSongs(card.param)
             "tag_group" -> loadTagGroupPage(card.param)
             else -> showKeywordPlaylistPage(card.param)
         }
+    }
+
+    /** 首页「本地推荐」入口行：本地曲库推荐卡单独一行入口，选中后进对应主题。 */
+    private fun openHomeLocalCards() {
+        val cards = homeLocalCards
+        if (cards.isEmpty()) {
+            showLocalPage()
+            return
+        }
+        if (cards.size == 1) {
+            openHomeCard(cards[0])
+            return
+        }
+        val items = cards.map { c -> c.title + " · " + c.subtitle }.toTypedArray()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("本地曲库推荐")
+            .setItems(items, DialogInterface.OnClickListener { _, which -> openHomeCard(cards[which]) })
+            .setNegativeButton("关闭", null)
+            .create()
+        dialog.showForTv(afterShow = { dialog.listView?.requestFocus() })
     }
 
     /**
@@ -10084,16 +10145,28 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             val f = runCatching { library.muse.fields() }.getOrDefault(CatalogFields())
             val cards = f.homeCards.take(3)
+            val localCards = f.localCards
             val langHint = f.languages.take(3).joinToString("/").ifEmpty { "国语/粤语/外语" }
             val rankHint = f.rankNames.firstOrNull()?.let { "真实榜单 · $it" } ?: "按点播热度排序"
             main.post {
                 homeBannerCards = cards
+                homeLocalCards = localCards
                 homeFieldLanguagesHint = langHint
                 homeFieldRankHint = rankHint
                 for (i in 0 until 3) {
                     val c = cards.getOrNull(i) ?: continue
                     homeBannerTitleViews[i]?.text = c.title
                     homeBannerSubViews[i]?.text = c.subtitle
+                }
+                // 本地推荐入口行：有本地推荐卡（官方+本地并用）才显示；隐藏时焦点照旧直下底栏。
+                homeLocalRow?.let { row ->
+                    row.visibility = if (localCards.isEmpty()) View.GONE else View.VISIBLE
+                    row.text = if (localCards.isEmpty()) "本地推荐"
+                    else "本地推荐 · " + localCards.take(3).joinToString(" / ") { it.title }
+                    homeBannerDance?.nextFocusDownId =
+                        if (localCards.isEmpty()) R.id.btn_bottom_exit else R.id.home_local_row
+                    btnBottomExit?.nextFocusUpId =
+                        if (localCards.isEmpty()) R.id.home_banner_dance else R.id.home_local_row
                 }
             }
         }

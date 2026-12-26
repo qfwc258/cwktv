@@ -111,11 +111,10 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         } else {
             ""
         }
-        // 命中数达上限即提前终止扫描,避免为分页显示对整个歌曲表做完整 COUNT。
-        args += SEARCH_COUNT_CAP.toString()
+        // 不再用 2000 上限截断：完整 COUNT，翻页总数与实际列表一致。
         return count(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM songs WHERE deleted_at IS NULL " +
-                "AND $condition$languageCondition LIMIT ?)",
+            "SELECT COUNT(*) FROM songs WHERE deleted_at IS NULL " +
+                "AND $condition$languageCondition",
             args.toTypedArray(),
         )
     }
@@ -220,15 +219,14 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         } else {
             ""
         }
-        // 占位符顺序须与 SQL 严格一致：歌名条件 → 歌手条件 → 语种 → LIMIT。
+        // 占位符顺序须与 SQL 严格一致：歌名条件 → 歌手条件 → 语种。不再用 2000 上限截断。
         val ordered = ArrayList<String>()
         ordered += nameArgs
         ordered += singerArgs
         if (languageCondition.isNotEmpty()) ordered += language.orEmpty()
-        ordered += SEARCH_COUNT_CAP.toString()
         return count(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM songs s WHERE s.deleted_at IS NULL " +
-                "AND ($nameCond OR $singerMatch)$languageCondition LIMIT ?)",
+            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL " +
+                "AND ($nameCond OR $singerMatch)$languageCondition",
             ordered.toTypedArray(),
         )
     }
@@ -1036,8 +1034,6 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         private const val TAG = "MuseDatabase"
         private const val DEFAULT_CDN_PATH = "https://pub.mcdn.cherryonline.cn/"
         const val PAGE_SIZE = 10
-        /** 搜索结果条数统计上限:达到该值即视为“足够多”,终止 COUNT 扫描以加速检索。 */
-        const val SEARCH_COUNT_CAP = 2000
         /**
          * 视频根目录。**必须是运行时取值**：存储根由 [AppPaths.init] 在启动时解析，
          * 不能再像以前那样用 `const val` 把 `/storage/emulated/0/...` 编译期内联进去。

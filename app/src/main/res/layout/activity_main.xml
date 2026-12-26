@@ -1003,6 +1003,23 @@
                             android:textSize="11sp" />
                     </LinearLayout>
                 </FrameLayout>
+
+                <!-- 本地曲库推荐入口行：官方+本地并用时才显示，官方 3 张推荐卡保底不再被本地占位 -->
+                <TextView
+                    android:id="@+id/home_local_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_home_card_sky"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="10dp"
+                    android:text="本地推荐"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
     </FrameLayout>

@@ -83,6 +83,13 @@ final class Core {
     private static final int URL_CACHE_HARD_MAX = 128;
     /** 收藏集合内存快照：避免列表每条都反序列化 SharedPreferences 的 StringSet。 */
     private static volatile Set<String> favCache;
+    // 手机端搜索关键词结果 LRU：重复搜热门歌/首字母零扫描；曲库重载时随 resetCaches 清空。
+    private static final Map<String, List<Song>> SEARCH_CACHE =
+        new LinkedHashMap<String, List<Song>>(64, .75f, true) {
+            @Override protected boolean removeEldestEntry(Map.Entry<String, List<Song>> e) {
+                return size() > 64;
+            }
+        };
     /** 扫码控制台并发连接上限，防止手机端高频轮询瞬间创建大量线程。 */
     private static final Semaphore HTTP_SLOTS = new Semaphore(6);
     private static final Pattern JSON_DATA = Pattern.compile("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
@@ -253,6 +260,7 @@ final class Core {
 
     private static void resetCaches() {
         publicRecent.clear();
+        synchronized (SEARCH_CACHE) { SEARCH_CACHE.clear(); }
         singerLoaded = false; singerKey = ""; singerEntries.clear(); singerIndex.clear();
         metaLoaded = false; metaKey = "";
         langNameById.clear(); langIdsByName.clear();
@@ -464,6 +472,17 @@ final class Core {
     }
     static long countSearch(String q) { return countSearch(q, "全部"); }
     static List<Song> search(String q, int limit, int offset) { return search(q, "全部", limit, offset); }
+    /** 手机点歌端搜索：关键词结果 LRU 缓存，重复查询零扫描，最多返回 30 首。 */
+    static List<Song> searchCached(String q) {
+        String key = q == null ? "" : q.trim();
+        synchronized (SEARCH_CACHE) {
+            List<Song> hit = SEARCH_CACHE.get(key);
+            if (hit != null) return hit;
+        }
+        List<Song> res = search(key, 30, 0);
+        synchronized (SEARCH_CACHE) { SEARCH_CACHE.put(key, res); }
+        return res;
+    }
     static List<Song> search(String q, String lang, int limit, int offset) {
         List<String> args = new ArrayList<>();
         String where = searchWhereAll(q, lang, args);
@@ -2039,10 +2058,35 @@ final class Core {
                 JSONArray q = new JSONArray();
                 synchronized (Core.class) { for (Song s : queue) q.put(s.json()); }
                 o.put("queue", q); o.put("db", hasDb()); o.put("count", songCount());
+                JSONArray favArr = new JSONArray();
+                for (String n : favs()) favArr.put(n);
+                o.put("favs", favArr);
             } else if (route.equals("/api/search")) {
                 JSONArray a = new JSONArray();
-                for (Song s : search(p.getOrDefault("q", ""), 60, 0)) a.put(s.json());
+                for (Song s : searchCached(p.getOrDefault("q", ""))) a.put(s.json());
                 o.put("songs", a);
+            } else if (route.equals("/api/favs")) {
+                JSONArray a = new JSONArray();
+                for (Song s : favSongs()) a.put(s.json());
+                o.put("songs", a);
+            } else if (route.equals("/api/fav/playall")) {
+                // 一键把收藏歌曲加入点歌队列：跳过已在队列/不可播的，一次通知与持久化。
+                List<Song> list = favSongs();
+                int added = 0;
+                synchronized (Core.class) {
+                    for (Song s : list) {
+                        if (s == null || inQueue(s) || !canPlay(s)) continue;
+                        bumpFreq(s);
+                        queue.add(s);
+                        added++;
+                    }
+                    while (queue.size() > 200) queue.remove(queue.size() - 1);
+                    persistPlaybackState();
+                    notifyChange();
+                }
+                prefetchQueue();
+                o.put("ok", true);
+                o.put("added", added);
             } else if (route.equals("/api/hot")) {
                 JSONArray a = new JSONArray();
                 for (Song s : hot(60, 0)) a.put(s.json());
@@ -2166,8 +2210,12 @@ final class Core {
             + ".act button.p{background:linear-gradient(135deg,#ffd56a,#ffb23f);color:#431440;font-weight:600;border:0}"
             + ".act button.d{background:rgba(255,118,154,.16);border-color:rgba(255,118,154,.3);color:#ffb3c5}"
             + ".act button.dis{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.08);color:#7d738f;font-weight:500;cursor:not-allowed;opacity:.75}"
+            + ".act button.fav{width:30px;padding:0;font-size:15px;line-height:28px;background:rgba(255,255,255,.08);color:#9c8fb0}"
+            + ".act button.fav.on{color:#ff769a;background:rgba(255,118,154,.16);border-color:rgba(255,118,154,.32)}"
+            + ".allbtn{width:100%;height:42px;margin-bottom:12px;border-radius:14px;background:linear-gradient(135deg,#b551ff,#7028d8);font-size:13px;font-weight:600;color:#fff}"
+            + ".allbtn:disabled{opacity:.5;cursor:not-allowed}"
             + ".empty{padding:26px 10px;text-align:center;color:#9c8fb0;font-size:12px}"
-            + "nav{position:fixed;z-index:5;left:50%;bottom:0;transform:translateX(-50%);width:min(100%,520px);display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:8px 14px calc(10px + env(safe-area-inset-bottom));background:linear-gradient(to top,rgba(8,1,16,.96),rgba(8,1,16,.72));border-top:1px solid rgba(255,255,255,.08)}"
+            + "nav{position:fixed;z-index:5;left:50%;bottom:0;transform:translateX(-50%);width:min(100%,520px);display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:8px 14px calc(10px + env(safe-area-inset-bottom));background:linear-gradient(to top,rgba(8,1,16,.96),rgba(8,1,16,.72));border-top:1px solid rgba(255,255,255,.08)}"
             + "nav button{position:relative;height:50px;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;color:#9c8fb0;gap:3px}"
             + "nav button i{font-style:normal;font-size:17px;line-height:18px}"
             + "nav button.on{color:#fff;background:rgba(255,255,255,.09)}"
@@ -2246,29 +2294,41 @@ final class Core {
             + "<div class=\"bhead\"><span>置顶歌曲将排在当前歌曲之后</span><span></span></div>"
             + "<div id=\"queueList\"></div>"
             + "</section>"
+            + "<section id=\"fav\" class=\"page\">"
+            + "<div class=\"head\"><div><p>MY FAVORITES</p><h2>我的收藏</h2></div><span id=\"favHead\">0 首</span></div>"
+            + "<button id=\"favPlayAll\" class=\"allbtn\" onclick=\"playAllFavs()\">♫ 一键全部点歌</button>"
+            + "<div id=\"favList\"></div>"
+            + "</section>"
             + "</main>"
             + "<nav><button class=\"on\" data-go=\"remote\"><i>⌂</i>遥控</button>"
             + "<button data-go=\"search\"><i>⌕</i>搜歌</button>"
-            + "<button data-go=\"queue\"><i>≡</i>已点<b id=\"navCount\" style=\"display:none\">0</b></button></nav>"
+            + "<button data-go=\"queue\"><i>≡</i>已点<b id=\"navCount\" style=\"display:none\">0</b></button>"
+            + "<button data-go=\"fav\"><i>♡</i>收藏</button></nav>"
             + "</div><div id=\"toast\"></div>";
     }
 
     private static String consoleJs() {
         return "var page='remote',lastQueueKey='',volTimer=0,volBusy=false;"
             + "var tab='rank',groups=[],singerItems=[],singerState={q:'',group:'全部歌手',offset:0,total:0,loading:false};"
-            + "var S=[[],[],[]];"
+            + "var S=[[],[],[],[]],FSET={},FKEY='';"
             + "function $(id){return document.getElementById(id)}"
             + "function esc(s){var m={38:'&amp;',60:'&lt;',62:'&gt;'};return String(s==null?'':s).replace(/[&<>]/g,function(c){return m[c.charCodeAt(0)]||c}).replace(/\\x27/g,'&#39;').replace(/\\x22/g,'&quot;')}"
             + "function toast(t){var e=$('toast');e.textContent=t;e.className='on';clearTimeout(e._t);e._t=setTimeout(function(){e.className=''},1800)}"
             + "function setConn(ok){$('offline').className=ok?'off':'off on';$('connDot').className=ok?'dot':'dot off';$('conn').textContent=ok?'已连接':'正在连接…'}"
             + "function api(u,b){var o=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),cache:'no-store'}:{cache:'no-store'};return fetch(u,o).then(function(r){return r.json()}).then(function(d){if(d&&(d.ok===false||d.error))throw new Error(d.error||'操作失败');setConn(true);return d}).catch(function(e){if(!b)setConn(false);throw e})}"
-            + "function open(p){page=p;var ps=document.querySelectorAll('.page');for(var i=0;i<ps.length;i++)ps[i].className='page'+(ps[i].id===p?' on':'');var ns=document.querySelectorAll('nav button');for(var j=0;j<ns.length;j++)ns[j].className=ns[j].getAttribute('data-go')===p?'on':'';if(p==='search')refreshTab();if(p==='queue')loadState()}"
+            + "function open(p){page=p;var ps=document.querySelectorAll('.page');for(var i=0;i<ps.length;i++)ps[i].className='page'+(ps[i].id===p?' on':'');var ns=document.querySelectorAll('nav button');for(var j=0;j<ns.length;j++)ns[j].className=ns[j].getAttribute('data-go')===p?'on':'';if(p==='search')refreshTab();if(p==='queue')loadState();if(p==='fav')loadFavs()}"
             + "document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('[data-go]'):null;if(b)open(b.getAttribute('data-go'))});"
             + "var QSET={},QKEY='';"
             + "function qkey(s){return (s.number||'')+'|'+(s.name||'')}"
-            + "function songRow(s,i,k,rank){var cls='idx'+(rank&&i<3?' top'+(i+1):'');var q=QSET[qkey(s)];return '<div class=row><div class=\"'+cls+'\">'+(i+1)+'</div><div class=info><b>'+esc(s.name)+'</b><p>'+esc(s.singer)+(s.lang?' · '+esc(s.lang):'')+'</p></div><div class=act>'+(q?'<button class=\"p dis\" disabled>已点</button>':'<button class=p onclick=point('+k+','+i+',0)>点歌</button>')+'<button onclick=point('+k+','+i+',1)>顶歌</button></div></div>'}"
-            + "function rerenderLists(){var ids=['rankList','nameList','singerSongList'];for(var i=0;i<ids.length;i++){var e=$(ids[i]);if(e&&e._a)renderSongs.apply(null,e._a)}}"
+            + "function songRow(s,i,k,rank){var cls='idx'+(rank&&i<3?' top'+(i+1):'');var q=QSET[qkey(s)];var f=FSET[s.number];return '<div class=row><div class=\"'+cls+'\">'+(i+1)+'</div><div class=info><b>'+esc(s.name)+'</b><p>'+esc(s.singer)+(s.lang?' · '+esc(s.lang):'')+'</p></div><div class=act>'+(q?'<button class=\"p dis\" disabled>已点</button>':'<button class=p onclick=point('+k+','+i+',0)>点歌</button>')+'<button onclick=point('+k+','+i+',1)>顶歌</button><button class=\"fav'+(f?' on':'')+'\" title=\"收藏\" onclick=fav('+k+','+i+')>'+(f?'♥':'♡')+'</button></div></div>'}"
+            + "function rerenderLists(){var ids=['rankList','nameList','singerSongList'];for(var i=0;i<ids.length;i++){var e=$(ids[i]);if(e&&e._a)renderSongs.apply(null,e._a)}if(page==='fav')renderFavs()}"
             + "function point(k,i,top){var s=S[k][i];if(!s)return;api(top?'/api/top':'/api/point',s).then(function(){if(!top){QSET[qkey(s)]=1;rerenderLists()}toast((top?'已顶歌：':'已点歌：')+s.name);loadState()}).catch(function(e){toast(e.message);loadState()})}"
+            + "function fav(k,i){var s=S[k][i];if(!s)return;api('/api/fav',s).then(function(){if(FSET[s.number])delete FSET[s.number];else FSET[s.number]=1;toast((FSET[s.number]?'已收藏：':'已取消收藏：')+s.name);rerenderLists();if(page==='fav')loadFavs()}).catch(function(e){toast(e.message)})}"
+            + "function favRow(s,i){var q=QSET[qkey(s)];return '<div class=row><div class=idx>'+(i+1)+'</div><div class=info><b>'+esc(s.name)+'</b><p>'+esc(s.singer)+(s.lang?' · '+esc(s.lang):'')+'</p></div><div class=act>'+(q?'<button class=\"p dis\" disabled>已点</button>':'<button class=p onclick=point(3,'+i+',0)>点歌</button>')+'<button onclick=point(3,'+i+',1)>顶歌</button><button class=d onclick=favDel('+i+')>删除</button></div></div>'}"
+            + "function renderFavs(){var a=S[3]||[];$('favHead').textContent=a.length?a.length+' 首':'';$('favPlayAll').disabled=!a.length;$('favList').innerHTML=a.length?a.map(function(s,i){return favRow(s,i)}).join(''):'<div class=empty>还没有收藏歌曲，去搜歌点 ♥ 收藏吧</div>'}"
+            + "function loadFavs(){api('/api/favs').then(function(d){S[3]=d.songs||[];renderFavs()}).catch(function(e){toast(e.message)})}"
+            + "function favDel(i){var s=(S[3]||[])[i];if(!s)return;api('/api/fav',s).then(function(){delete FSET[s.number];toast('已取消收藏：'+s.name);loadFavs();rerenderLists();loadState()}).catch(function(e){toast(e.message)})}"
+            + "function playAllFavs(){api('/api/fav/playall',{}).then(function(d){var n=d.added||0;toast(n>0?('已加入 '+n+' 首到已点列表'):'收藏歌曲已全部在队列中或不可播放');loadState();if(page==='fav')renderFavs()}).catch(function(e){toast(e.message)})}"
             + "function renderSongs(el,count,title,elTitle,k,rank){S[k]=S[k]||[];var a=S[k];var box=$(el);box._a=[el,count,title,elTitle,k,rank];box.innerHTML=a.length?a.map(function(s,i){return songRow(s,i,k,rank)}).join(''):'<div class=empty>暂无歌曲</div>';$(count).textContent=a.length?a.length+' 首':'';if(elTitle)$(elTitle).textContent=title}"
             + "function setTab(t){tab=t;var bs=document.querySelectorAll('#search .tabs button');for(var i=0;i<bs.length;i++)bs[i].className=bs[i].getAttribute('data-tab')===t?'on':'';var ps=document.querySelectorAll('#search .pane');for(var j=0;j<ps.length;j++)ps[j].className='pane'+(ps[j].id==='pane-'+t?' on':'');refreshTab()}"
             + "function refreshTab(){if(tab==='rank')loadRank();else if(tab==='name'){if($('q').value.trim())doSearch()}else if(tab==='singer'){if($('singerSongs').style.display!=='none')return;loadSingers(false)}}"
@@ -2287,7 +2347,7 @@ final class Core {
             + "function queueTop(i){api('/api/queue/top',{index:i}).then(function(){toast('已置顶');loadState()}).catch(function(e){toast(e.message)})}"
             + "function queueDel(i){api('/api/queue/remove',{index:i}).then(function(){toast('已删除');loadState()}).catch(function(e){toast(e.message)})}"
             + "function renderQueue(q){$('queueHead').textContent=q.length+' 首';var el=$('queueList');if(!q.length){el.innerHTML='<div class=empty>队列空，去搜歌点几首吧</div>';return}el.innerHTML=q.map(function(s,i){return '<div class=row><div class=idx>'+('0'+(i+1)).slice(-2)+'</div><div class=info><b>'+esc(s.name)+'</b><p>'+esc(s.singer)+(s.lang?' · '+esc(s.lang):'')+'</p></div><div class=act><button onclick=queueTop('+i+')>置顶</button><button class=d onclick=queueDel('+i+')>删除</button></div></div>'}).join('')}"
-            + "function renderState(d){d=d||{};var c=d.current||{};var playing=!!d.playing&&!!c.name;$('nowTitle').textContent=c.name||'暂无歌曲';$('nowSinger').textContent=c.name?(c.singer||'未知歌手'):'请先点一首喜欢的歌';$('playIcon').textContent=playing?'Ⅱ':'▶';$('playText').textContent=playing?'暂停':'播放';var q=d.queue||[];var nq=q[0]||null;$('nextSong').textContent=nq?nq.name:'队列为空';$('libInfo').textContent=d.db?('曲库 '+d.count+' 首'):'曲库未就绪';if(!volBusy){var v=typeof d.volume==='number'?d.volume:80;$('vol').value=v;$('volVal').textContent=v}$('muteBtn').textContent=d.muted?'取消静音':'静音';$('toneVal').textContent=(d.tone>0?'+':'')+(d.tone||0)+' 半音';$('accomp').className=d.vocalOriginal?'':'on';$('orig').className=d.vocalOriginal?'on':'';$('qCount').textContent=q.length;var nc=$('navCount');nc.textContent=q.length;nc.style.display=q.length?'grid':'none';var key=q.map(function(x){return x.number+x.name}).join('|');if(key!==lastQueueKey||page==='queue'){lastQueueKey=key;renderQueue(q)}var ns={};for(var qi=0;qi<q.length;qi++)ns[qkey(q[qi])]=1;var nk=Object.keys(ns).sort().join(',');if(nk!==QKEY){QKEY=nk;QSET=ns;rerenderLists()}}"
+            + "function renderState(d){d=d||{};var c=d.current||{};var playing=!!d.playing&&!!c.name;$('nowTitle').textContent=c.name||'暂无歌曲';$('nowSinger').textContent=c.name?(c.singer||'未知歌手'):'请先点一首喜欢的歌';$('playIcon').textContent=playing?'Ⅱ':'▶';$('playText').textContent=playing?'暂停':'播放';var q=d.queue||[];var nq=q[0]||null;$('nextSong').textContent=nq?nq.name:'队列为空';$('libInfo').textContent=d.db?('曲库 '+d.count+' 首'):'曲库未就绪';if(!volBusy){var v=typeof d.volume==='number'?d.volume:80;$('vol').value=v;$('volVal').textContent=v}$('muteBtn').textContent=d.muted?'取消静音':'静音';$('toneVal').textContent=(d.tone>0?'+':'')+(d.tone||0)+' 半音';$('accomp').className=d.vocalOriginal?'':'on';$('orig').className=d.vocalOriginal?'on':'';$('qCount').textContent=q.length;var nc=$('navCount');nc.textContent=q.length;nc.style.display=q.length?'grid':'none';var key=q.map(function(x){return x.number+x.name}).join('|');if(key!==lastQueueKey||page==='queue'){lastQueueKey=key;renderQueue(q)}var ns={};for(var qi=0;qi<q.length;qi++)ns[qkey(q[qi])]=1;var nk=Object.keys(ns).sort().join(',');if(nk!==QKEY){QKEY=nk;QSET=ns;rerenderLists()}var fs=d.favs||[];var fset={};for(var fi=0;fi<fs.length;fi++)fset[fs[fi]]=1;var fk=Object.keys(fset).sort().join(',');if(fk!==FKEY){FKEY=fk;FSET=fset;rerenderLists();if(page==='fav')loadFavs()}}"
             + "function loadState(){api('/api/state').then(renderState).catch(function(){})}"
             + "var vb=function(){volBusy=true};var ve=function(){setTimeout(function(){volBusy=false},450)};"
             + "var vi=$('vol');vi.addEventListener('pointerdown',vb);vi.addEventListener('touchstart',vb);vi.addEventListener('mousedown',vb);"

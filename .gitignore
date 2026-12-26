@@ -6,3 +6,5 @@ duojuktv-v*.apk
 多聚K歌-v*.apk
 RELEASE_NOTES.txt
 *.log
+__pycache__/
+*.pyc

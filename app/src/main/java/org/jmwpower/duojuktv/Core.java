@@ -1522,8 +1522,8 @@ final class Core {
                                 List<Map.Entry<Long, Long>> ordered = new ArrayList<>(URL_CACHE_EXP.entrySet());
                                 ordered.sort((a, b) -> Long.compare(a.getValue(), b.getValue()));
                                 int drop = ordered.size() - 64;
-                                for (int i = 0; i < drop; i++) {
-                                    Long k = ordered.get(i).getKey();
+                                for (int j = 0; j < drop; j++) {
+                                    Long k = ordered.get(j).getKey();
                                     URL_CACHE_EXP.remove(k); URL_CACHE.remove(k);
                                 }
                             }

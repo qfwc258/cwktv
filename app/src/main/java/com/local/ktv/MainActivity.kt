@@ -932,6 +932,8 @@ class MainActivity : AppCompatActivity() {
             enabled.size == 1 -> "多聚本地曲库"
             else -> "未初始化"
         }
+        // 首页三张推荐卡标题/副标题/点击目标随当前曲库真实字段刷新
+        applyHomeBannerFields()
         refreshLibrary(Runnable {
             hideCatalogGuide()
             if (!message.isNullOrEmpty()) toast(message)
@@ -1794,12 +1796,12 @@ class MainActivity : AppCompatActivity() {
             "新歌推荐",
             "网络/本地新增歌曲",
             View.OnClickListener { v: View? -> showSongs("全部") })
-        addTile(grid, "热门排行", "按点播热度排序", View.OnClickListener { v: View? -> showRank() })
+        addTile(grid, "热门排行", homeFieldRankHint, View.OnClickListener { v: View? -> showRank() })
         addTile(grid, "歌星点歌", "按歌手查找", View.OnClickListener { v: View? -> showSingers() })
         addTile(
             grid,
             "语种点歌",
-            "国语/粤语/外语",
+            homeFieldLanguagesHint,
             View.OnClickListener { v: View? -> showLanguages() })
         addTile(
             grid,
@@ -2141,10 +2143,16 @@ class MainActivity : AppCompatActivity() {
                 renderSongs()
             }
         })
-        // 歌手分类:优先使用数据库区域
+        // 歌手分类:按当前曲库真实字典表(singer_region/singer_form 或 singer_areas/singer_types)生成
         if (library.muse.isAvailable()) {
-            val groups =
-                arrayOf<String?>("全部歌手", "大陆", "港台", "外国", "中国", "男", "女", "组合")
+            val fieldGroups = runCatching { library.muse.fields().singerGroups }.getOrDefault(emptyList())
+            val groups = ArrayList<String?>()
+            groups.add("全部歌手")
+            for (g in fieldGroups) if (g.isNotEmpty() && g != "全部歌手" && g != "全部") groups.add(g)
+            if (groups.size == 1) {
+                // 字典表缺失时退回通用分组，保证分组按钮不空
+                groups.addAll(arrayOf("大陆", "港台", "外国", "中国", "男", "女", "组合"))
+            }
             for (group in groups) {
                 groupPanel.addView(
                     button(
@@ -2198,13 +2206,20 @@ class MainActivity : AppCompatActivity() {
         io.execute(Runnable {
             var area: String? = null
             var type: String? = null
-            if ("大陆" == group) area = "大陆"
-            else if ("港台" == group) area = "港台"
-            else if ("外国" == group) area = "外国"
-            else if ("中国" == group) area = "中国"
-            else if ("男" == group) type = "男"
-            else if ("女" == group) type = "女"
-            else if ("组合" == group) type = "组合"
+            val g = group.orEmpty()
+            if ("大陆" == g) area = "大陆"
+            else if ("港台" == g) area = "港台"
+            else if ("外国" == g || "国外" == g) area = "外国"
+            else if ("中国" == g) area = "中国"
+            else if ("男" == g) type = "男"
+            else if ("女" == g) type = "女"
+            else if ("组合" == g) type = "组合"
+            else if (g.isNotEmpty() && g != "全部歌手" && g != "全部") {
+                // 曲库字典新增的地区/性别标签：按官方/本地字段原样透传，避免动态分组落空
+                val regions = arrayOf("大陆", "港台", "外国", "国外", "中国", "日韩", "欧美")
+                val forms = arrayOf("男", "女", "组合", "乐队")
+                if (regions.contains(g)) area = g else if (forms.contains(g)) type = g
+            }
             val result: MutableList<Array<String?>> = library.muse.singers(area, type, 0, 200)
             main.post(Runnable {
                 for (s in result) adapter.add(s[1]) // s[1] 是歌手名
@@ -8418,10 +8433,17 @@ class MainActivity : AppCompatActivity() {
     private var homeCardFavorite: TextView? = null
     private var homeCardCategory: TextView? = null
 
-    /** 首页右侧固定推荐卡（新歌榜 / 戏曲 / 广场舞） */
+    /** 首页右侧固定推荐卡：标题/副标题随当前曲库真实字段动态生成 */
     private var homeBannerNew: View? = null
     private var homeBannerOpera: View? = null
     private var homeBannerDance: View? = null
+    private var homeBannerTitleViews = arrayOfNulls<TextView>(3)
+    private var homeBannerSubViews = arrayOfNulls<TextView>(3)
+    /** 三张推荐卡对应的真实主题分派信息（由 library.muse.fields().homeCards 生成） */
+    private var homeBannerCards: List<CatalogHomeCard> = emptyList()
+    /** 首页快速入口副标题用到的真实字段文案（语种/榜单），随曲库切换刷新 */
+    private var homeFieldLanguagesHint: String = "国语/粤语/外语"
+    private var homeFieldRankHint: String = "按点播热度排序"
 
     /** 当前歌曲顶部提示(用于子页面左列)  */
     private var textCurrentSongTip: TextView? = null
@@ -8685,6 +8707,12 @@ class MainActivity : AppCompatActivity() {
         homeBannerNew = findViewById<View?>(R.id.home_banner_new)
         homeBannerOpera = findViewById<View?>(R.id.home_banner_opera)
         homeBannerDance = findViewById<View?>(R.id.home_banner_dance)
+        homeBannerTitleViews[0] = findViewById<TextView?>(R.id.home_banner_new_title)
+        homeBannerTitleViews[1] = findViewById<TextView?>(R.id.home_banner_opera_title)
+        homeBannerTitleViews[2] = findViewById<TextView?>(R.id.home_banner_dance_title)
+        homeBannerSubViews[0] = findViewById<TextView?>(R.id.home_banner_new_sub)
+        homeBannerSubViews[1] = findViewById<TextView?>(R.id.home_banner_opera_sub)
+        homeBannerSubViews[2] = findViewById<TextView?>(R.id.home_banner_dance_sub)
 
         // ===== 子页面外壳 =====
         textCurrentSongTip = findViewById<TextView?>(R.id.text_current_song_tip)
@@ -8962,6 +8990,8 @@ class MainActivity : AppCompatActivity() {
         syncPlayerInfo()
         // 隐藏已点的子页面辅助控件
         if (subCategoryScroll != null) subCategoryScroll!!.setVisibility(View.GONE)
+        // 首页三张推荐卡文案随当前曲库真实字段同步（切库/下载返回首页后立即刷新）
+        applyHomeBannerFields()
         window.decorView.post {
             prepareTvFocusableTree(window.decorView)
             // TV 端首页播放控制默认聚焦「切歌」，避免默认落在搜索或误触返回。
@@ -10029,14 +10059,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 首页右侧固定推荐卡点击：常驻三卡各自直达，不再依赖轮播下标。
-     * 0=新歌榜(榜单页选中新歌榜) 1=戏曲(剧种歌单网格) 2=广场舞(聚合歌单卡片)。
+     * 首页右侧固定推荐卡点击：按当前曲库真实字段生成的 [CatalogHomeCard] 分派，
+     * 不再写死「新歌榜/戏曲/广场舞」；字段尚未就绪时退回到榜单页默认行为。
      */
     private fun openHomeBannerTarget(index: Int) {
-        when (index) {
-            0 -> loadHotSongs("新歌榜")
-            1 -> loadTagGroupPage("戏曲")
-            else -> showKeywordPlaylistPage("广场舞")
+        val card = homeBannerCards.getOrNull(index)
+        if (card == null) {
+            loadHotSongs()
+            return
+        }
+        when (card.action) {
+            "rank" -> loadHotSongs(card.param)
+            "tag_group" -> loadTagGroupPage(card.param)
+            else -> showKeywordPlaylistPage(card.param)
+        }
+    }
+
+    /**
+     * 用当前启用曲库的真实字段字典刷新首页三张推荐卡：标题/副标题/点击目标全部随曲库而变。
+     * 在曲库就绪后异步读取，避免阻塞 UI；纯本地模式显示多聚库真实分类/剧种/舞曲主题，
+     * 官方+本地并用时按 1:1 交错各显其名。
+     */
+    private fun applyHomeBannerFields() {
+        io.execute {
+            val f = runCatching { library.muse.fields() }.getOrDefault(CatalogFields())
+            val cards = f.homeCards.take(3)
+            val langHint = f.languages.take(3).joinToString("/").ifEmpty { "国语/粤语/外语" }
+            val rankHint = f.rankNames.firstOrNull()?.let { "真实榜单 · $it" } ?: "按点播热度排序"
+            main.post {
+                homeBannerCards = cards
+                homeFieldLanguagesHint = langHint
+                homeFieldRankHint = rankHint
+                for (i in 0 until 3) {
+                    val c = cards.getOrNull(i) ?: continue
+                    homeBannerTitleViews[i]?.text = c.title
+                    homeBannerSubViews[i]?.text = c.subtitle
+                }
+            }
         }
     }
 

@@ -1201,9 +1201,78 @@ class LocalCatalogDb(private val initialPath: String = "") {
         "广场舞", "戏曲", "红歌", "民歌", "儿歌", "情歌", "摇滚", "古风", "怀旧", "DJ",
     )
 
-    /** 戏曲标签组的剧种子歌单名，用于首页「戏曲」→ 剧种歌单网格。 */
-    private val OPERA_GENRES = arrayOf(
+    /** 戏曲标签组的剧种子歌单名（仅作字典表缺失时的兜底）；正常从 song_type 的戏曲大类动态读取。 */
+    private val OPERA_GENRES_FALLBACK = arrayOf(
         "黄梅戏", "京剧", "粤剧", "越剧", "豫剧", "评剧", "昆曲", "曲剧", "花鼓戏", "二人转", "潮剧",
+    )
+
+    /** 从 song_type 中「戏曲」大类(category_id)动态读取真实剧种名，字段随曲库而变。 */
+    private fun operaGenres(): List<String> = synchronized(metaLock) {
+        if (!metaLoaded) ensureMetaLocked()
+        val operaCatIds = categoryNameById.entries
+            .filter { it.value.contains("戏曲") }
+            .map { it.key }.toSet()
+        val fromDict = categoryTypeIds.entries
+            .filter { operaCatIds.contains(it.key) }
+            .flatMap { it.value }
+            .mapNotNull { typeNameById[it] }
+            .distinct()
+        fromDict.ifEmpty { OPERA_GENRES_FALLBACK.toList() }
+    }
+
+    /**
+     * 本库真实「字段名」字典：歌手分组、榜单、标签组、语种、戏曲剧种、首页三张推荐卡，
+     * 全部来自 song_category / song_type / song_language / singer_region / singer_form 真实字典表。
+     * 供首页栏目名称随曲库字段而变，避免写死官方 Muse 库的主题名。
+     */
+    fun fields(): CatalogFields {
+        // 先在 metaLock 内取字典快照，再在锁外做 COUNT，避免 metaLock→this 的锁顺序风险。
+        val (regions, forms, cats, types, langs) = synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            val r = singerRegionNameById.values.distinct().toList()
+            val f = singerFormNameById.values.distinct().toList()
+            val c = categoryListCache.toList()
+            val t = typeIdsByName.keys.sorted()
+            val l = langIdsByName.keys.sorted()
+            FiveDict(r, f, c, t, l)
+        }
+        val singerGroups = (regions + forms).filter { it.isNotEmpty() }
+        val operas = operaGenres()
+        // 榜单名：用真实大类 + 曲风，按库内确有歌曲筛选；最多取前 6 个，与官方榜单交错展示。
+        val rankNames = (cats + types).filter { countThemeSongs(it) > 0 }.distinct().take(6)
+        val tagGroups = cats
+        // 首页三张推荐卡：标题与副标题全部取自真实字段，点击目标落到本库真实主题歌单。
+        val cards = ArrayList<CatalogHomeCard>()
+        val firstTheme = rankNames.firstOrNull()
+        if (firstTheme != null) {
+            cards.add(CatalogHomeCard(firstTheme, "本地曲库 · 热门分类", "keyword", firstTheme))
+        }
+        val operaTheme = operas.firstOrNull { countThemeSongs(it) > 0 }
+        if (operaTheme != null) {
+            cards.add(CatalogHomeCard(operaTheme, "本地曲库 · 经典剧种", "keyword", operaTheme))
+        }
+        val danceTheme = (types + cats).firstOrNull {
+            (it.contains("舞") || it.contains("迪高") || it.contains("DISCO", true)) && countThemeSongs(it) > 0
+        }
+        if (danceTheme != null) {
+            cards.add(CatalogHomeCard(danceTheme, "本地曲库 · 舞曲精选", "keyword", danceTheme))
+        }
+        return CatalogFields(
+            singerGroups = singerGroups,
+            rankNames = rankNames,
+            tagGroups = tagGroups,
+            languages = langs,
+            operaGenres = operas,
+            homeCards = cards,
+        )
+    }
+
+    private data class FiveDict(
+        val regions: List<String>,
+        val forms: List<String>,
+        val cats: List<String>,
+        val types: List<String>,
+        val langs: List<String>,
     )
 
     /** 主题卡片缓存（避免每次 categoryPlaylists 都跑 10 次 COUNT）。 */
@@ -1249,10 +1318,30 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun playlists(offset: Int, limit: Int): MutableList<Array<String?>> =
         virtualPlaylists().drop(offset).take(limit).toMutableList()
 
-    fun rankPlaylists(): MutableList<Array<String?>> = mutableListOf(
-        arrayOf("duoju_hot", "热门排行", "1", "0"),
-        arrayOf("duoju_new", "最新曲库", "2", "0"),
-    )
+    /**
+     * 本地榜单名全部取自真实字典表：总榜 + song_category 大类 + song_type 曲风（仅保留库内确有歌曲者）。
+     * 使排行榜页的榜单字段名随本地曲库字段而变，而非固定「热门排行/最新曲库」。
+     */
+    fun rankPlaylists(): MutableList<Array<String?>> {
+        val out = mutableListOf(
+            arrayOf<String?>("duoju_hot", "热门排行", "1", "0"),
+            arrayOf<String?>("duoju_new", "最新曲库", "2", "0"),
+        )
+        val (cats, dict) = synchronized(metaLock) {
+            if (!metaLoaded) ensureMetaLocked()
+            val c = categoryListCache.toList()
+            Pair(c, c + typeIdsByName.keys.sorted())
+        }
+        val seen = HashSet<String>()
+        val catSet = cats.map { it.lowercase(Locale.ROOT) }.toSet()
+        for (name in dict) {
+            if (name.isEmpty() || !seen.add(name.lowercase(Locale.ROOT))) continue
+            if (countThemeSongs(name) <= 0) continue
+            val id = if (catSet.contains(name.lowercase(Locale.ROOT))) "duoju_cat:$name" else "duoju_type:$name"
+            out.add(arrayOf<String?>(id, name, "0", "0"))
+        }
+        return out
+    }
 
     fun rankSongs(playlistId: String, offset: Int, limit: Int): MutableList<Song> =
         songsInPlaylist(playlistId, offset, limit)
@@ -1297,7 +1386,7 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun tagGroupPlaylists(groupName: String?, offset: Int, limit: Int): MutableList<Array<String?>> {
         if (groupName.isNullOrBlank()) return mutableListOf()
         val out = when {
-            groupName.contains("戏曲") -> OPERA_GENRES.filter { countThemeSongs(it) > 0 }
+            groupName.contains("戏曲") -> operaGenres().filter { countThemeSongs(it) > 0 }
                 .map { arrayOf<String?>("duoju_theme:$it", it, "0", "0") }
             countThemeSongs(groupName) > 0 ->
                 listOf(arrayOf<String?>("duoju_theme:$groupName", groupName, "0", "0"))

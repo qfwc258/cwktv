@@ -656,6 +656,49 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         return tagGroupPlaylistNames(groupName).size
     }
 
+    /**
+     * 官方曲库真实「字段名」字典：歌手分组(singer_areas/singer_types)、榜单(playlists type=2)、
+     * 标签组(tag_groups)、语种(song_langs)、戏曲剧种(tag_groups 戏曲组)、首页三张真实主题卡。
+     * 全部取自官方库字典表，供首页栏目名称随曲库字段而变；compat 模式下委托聚合层交错合并。
+     */
+    fun fields(): CatalogFields {
+        compat?.let { return it.fields() }
+        val areas = stringRows("SELECT name FROM singer_areas WHERE deleted_at IS NULL ORDER BY sort_no ASC")
+        val types = stringRows("SELECT name FROM singer_types WHERE deleted_at IS NULL ORDER BY sort_no ASC")
+        val singerGroups = (areas + types).filter { it.isNotEmpty() }
+        val rankNames = rows(
+            "SELECT name FROM playlists WHERE deleted_at IS NULL AND type=2 " +
+                "ORDER BY CASE WHEN rank_type IS NULL THEN 1 ELSE 0 END, rank_type ASC, rec_score DESC",
+        ) { it.getString(0) }.filterNotNull().filter(String::isNotEmpty)
+        val groupNames = stringRows("SELECT name FROM tag_groups WHERE deleted_at IS NULL ORDER BY sort_no ASC")
+        val languages = stringRows("SELECT name FROM song_langs WHERE deleted_at IS NULL ORDER BY sort_no ASC")
+        val operas = tagGroupPlaylistNames("戏曲")
+        val cards = ArrayList<CatalogHomeCard>()
+        val firstRank = rankNames.firstOrNull()
+        if (firstRank != null) {
+            cards.add(CatalogHomeCard(firstRank, "真实榜单 · 按热度排序", "rank", firstRank))
+        }
+        val operaGroup = groupNames.firstOrNull { it.contains("戏曲") }
+        if (operaGroup != null) {
+            cards.add(CatalogHomeCard(operaGroup, "经典剧种精选", "tag_group", operaGroup))
+        }
+        // 从曲风/主题标签组的真实 tags 里挑一个含「舞」或首个主题词，避免写死「广场舞」。
+        val allTags = groupNames.flatMap { tagGroupPlaylistNames(it) }
+        val dance = allTags.firstOrNull { it.contains("舞") || it.contains("DISCO", true) }
+        val theme = dance ?: allTags.firstOrNull() ?: rankNames.getOrNull(1)
+        if (theme != null) {
+            cards.add(CatalogHomeCard(theme, "热门主题合集", "keyword", theme))
+        }
+        return CatalogFields(
+            singerGroups = singerGroups,
+            rankNames = rankNames,
+            tagGroups = groupNames,
+            languages = languages,
+            operaGenres = operas,
+            homeCards = cards,
+        )
+    }
+
     fun songsInPlaylist(playlistId: String, offset: Int, limit: Int): MutableList<Song> {
         compat?.let { return it.songsInPlaylist(playlistId, offset, limit) }
         return songs(

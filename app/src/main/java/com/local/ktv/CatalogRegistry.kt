@@ -15,6 +15,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
+ * 首页推荐卡的「曲库真实字段」描述：标题/副标题/点击目标均由当前启用曲库的字典表生成，
+ * 切库或换库后首页卡片名称自动跟随曲库字段，不再写死为官方 Muse 库的主题名。
+ * action: rank(榜单) | tag_group(标签组分组) | keyword(主题关键词)
+ */
+data class CatalogHomeCard(
+    val title: String,
+    val subtitle: String,
+    val action: String,
+    val param: String,
+)
+
+/**
+ * 单个曲库「字段名」字典：全部取自该曲库真实字典表，供首页栏目名称/分组/推荐卡动态渲染。
+ * 聚合层按 1:1 交错合并各启用曲库的字典，实现「首页字段名随曲库字段而变」。
+ */
+data class CatalogFields(
+    val singerGroups: List<String> = emptyList(),
+    val rankNames: List<String> = emptyList(),
+    val tagGroups: List<String> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val operaGenres: List<String> = emptyList(),
+    val homeCards: List<CatalogHomeCard> = emptyList(),
+)
+
+/**
  * 多曲库聚合中心：官方 Muse 曲库与任意多个本地 .db 曲库可同时启用、合并检索。
  *
  * 所有查询方法签名与 [MuseDatabase] 完全一致，[MuseDatabase] 通过 `compat` 委托本对象；
@@ -973,6 +998,57 @@ object CatalogRegistry {
         if (theme.isEmpty()) return mutableListOf()
         return if (q.isEmpty()) local.themeSongs(theme, 0, maxRows)
         else local.searchThemeSongs(theme, keyword, 0, maxRows)
+    }
+
+    /** 按库 1:1 交错合并字符串字典（去重、保序）。 */
+    private fun interleaveStringLists(lists: List<List<String>>): List<String> {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        val max = lists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until max) {
+            for (list in lists) {
+                if (i >= list.size) continue
+                val v = list[i].trim()
+                if (v.isNotEmpty() && seen.add(v.lowercase(Locale.ROOT))) out.add(v)
+            }
+        }
+        return out
+    }
+
+    /**
+     * 首页「字段名」聚合字典：把所有启用曲库的真实字典表按 1:1 交错合并，
+     * 使首页推荐卡、歌手分组、榜单、标签组、语种、剧种名称随曲库字段而变。
+     * 纯本地模式只用本地多聚库字段；官方+本地并用时两者真实字段各占约一半。
+     * 每个引擎只读取一次 [CatalogFields]，避免本地库重复跑大量 COUNT 查询。
+     */
+    fun fields(): CatalogFields = withRead {
+        cached(CacheKey(cacheEpoch, "dict", listOf("fields"))) {
+            val perSource = sources.map { src ->
+                runCatching { src.on({ it.fields() }, { it.fields() }) }.getOrDefault(CatalogFields())
+            }
+            val singerGroups = interleaveStringLists(perSource.map { it.singerGroups })
+            val rankNames = interleaveStringLists(perSource.map { it.rankNames })
+            val tagGroups = interleaveStringLists(perSource.map { it.tagGroups })
+            val languages = interleaveStringLists(perSource.map { it.languages })
+            val operaGenres = interleaveStringLists(perSource.map { it.operaGenres })
+            // 首页三张推荐卡：逐库取真实主题卡后按 1:1 交错，凑满 3 张。
+            val cardLists = perSource.map { it.homeCards }
+            val cards = ArrayList<CatalogHomeCard>()
+            val seenTitles = HashSet<String>()
+            val max = cardLists.maxOfOrNull { it.size } ?: 0
+            for (i in 0 until max) {
+                for (list in cardLists) {
+                    if (i >= list.size) continue
+                    val card = list[i]
+                    if (card.title.isNotEmpty() && seenTitles.add(card.title.lowercase(Locale.ROOT))) {
+                        cards.add(card)
+                    }
+                    if (cards.size >= 3) break
+                }
+                if (cards.size >= 3) break
+            }
+            listOf(CatalogFields(singerGroups, rankNames, tagGroups, languages, operaGenres, cards))
+        }.first()
     }
 
     fun rankPlaylists(): MutableList<Array<String?>> = withRead {

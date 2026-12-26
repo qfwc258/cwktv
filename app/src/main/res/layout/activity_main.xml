@@ -877,6 +877,7 @@
                         android:paddingEnd="12dp"
                         android:paddingBottom="12dp">
                         <TextView
+                            android:id="@+id/home_banner_new_title"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="新歌榜"
@@ -884,6 +885,7 @@
                             android:textSize="19sp"
                             android:textStyle="bold" />
                         <TextView
+                            android:id="@+id/home_banner_new_sub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
@@ -930,6 +932,7 @@
                         android:paddingEnd="12dp"
                         android:paddingBottom="12dp">
                         <TextView
+                            android:id="@+id/home_banner_opera_title"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="戏曲"
@@ -937,6 +940,7 @@
                             android:textSize="19sp"
                             android:textStyle="bold" />
                         <TextView
+                            android:id="@+id/home_banner_opera_sub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
@@ -982,6 +986,7 @@
                         android:paddingEnd="12dp"
                         android:paddingBottom="12dp">
                         <TextView
+                            android:id="@+id/home_banner_dance_title"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="广场舞"
@@ -989,6 +994,7 @@
                             android:textSize="19sp"
                             android:textStyle="bold" />
                         <TextView
+                            android:id="@+id/home_banner_dance_sub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"

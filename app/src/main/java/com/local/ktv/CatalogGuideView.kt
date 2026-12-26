@@ -127,10 +127,11 @@ class CatalogGuideView(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
-        btnMuse = guideButton(if (compact) "官方曲库" else "下载官方曲库", primary = true) { actions.onDownloadMuse() }
-        btnDuoju = guideButton(if (compact) "多聚曲库" else "下载多聚曲库", primary = false) { actions.onDownloadDuoju() }
-        actionsRow.addView(btnMuse, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) })
-        actionsRow.addView(btnDuoju, LinearLayout.LayoutParams(0, dp(44), 1f))
+        // 多聚本地曲库为主力，首启引导主推多聚；官方 Muse 仅作兜底补充。
+        btnDuoju = guideButton(if (compact) "多聚曲库" else "下载多聚曲库(主力)", primary = true) { actions.onDownloadDuoju() }
+        btnMuse = guideButton(if (compact) "官方曲库" else "官方曲库(备用)", primary = false) { actions.onDownloadMuse() }
+        actionsRow.addView(btnDuoju, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) })
+        actionsRow.addView(btnMuse, LinearLayout.LayoutParams(0, dp(44), 1f))
         card.addView(actionsRow, LinearLayout.LayoutParams(-1, -2))
 
         val moreRow = LinearLayout(context).apply {
@@ -172,7 +173,7 @@ class CatalogGuideView(
      * 返回是否成功拿到焦点；窗口还没获焦时调用方会稍后重试。
      */
     fun focusDefault(): Boolean {
-        val order = listOf(btnCancel, btnMuse, btnDuoju, btnPick, btnRescan, dismissButton)
+        val order = listOf(btnCancel, btnDuoju, btnMuse, btnPick, btnRescan, dismissButton)
         for (v in order) {
             if (v.visibility == View.VISIBLE && v.isEnabled && v.isFocusable) {
                 if (v.requestFocus() || v.requestFocusFromTouch()) return true
@@ -202,8 +203,8 @@ class CatalogGuideView(
         btnPick.isEnabled = !downloading
         btnRescan.isEnabled = !downloading
         dismissButton.isEnabled = !downloading
-        btnMuse.text = if (downloading) "下载中…" else if (compact) "官方曲库" else "下载官方曲库"
-        btnDuoju.text = if (downloading) "下载中…" else if (compact) "多聚曲库" else "下载多聚曲库"
+        btnMuse.text = if (downloading) "下载中…" else if (compact) "官方曲库" else "官方曲库(备用)"
+        btnDuoju.text = if (downloading) "下载中…" else if (compact) "多聚曲库" else "下载多聚曲库(主力)"
         btnCancel.visibility = if (downloading) View.VISIBLE else View.GONE
         // 当前焦点所在的按钮被禁用/隐藏（例如开始下载、下载结束取消按钮收起）时，
         // 焦点会被系统清空 → 在卡内补一个可用目标，遥控器焦点不会悬空。

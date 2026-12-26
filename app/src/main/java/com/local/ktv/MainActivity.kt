@@ -9023,13 +9023,15 @@ class MainActivity : AppCompatActivity() {
         applyHomeBannerFields()
         window.decorView.post {
             prepareTvFocusableTree(window.decorView)
-            // TV 端首页播放控制默认聚焦「切歌」，避免默认落在搜索或误触返回。
+            // D4：TV 端首页默认焦点落到选歌入口（歌名 → 排行榜 → 本地），
+            // 避免落在「切歌」或搜索键上导致遥控一进首页无法直接选歌。
             val focused = window.decorView.findFocus()
             if (!DeviceProfile.isPhone(this) && !isFullScreen && currentPage == "首页" &&
                 !catalogGuideNeedsFocus && catalogGuide?.visibility != View.VISIBLE &&
-                (focused == null || focused === btnTopSearch)
+                (focused == null || focused === btnTopSearch || focused === btnTopNext)
             ) {
-                btnTopNext?.requestFocus()
+                val entry = homeCardSong ?: homeCardRank ?: homeCardLocal
+                if (entry?.requestFocus() != true) btnTopNext?.requestFocus()
             }
         }
     }
@@ -10129,7 +10131,7 @@ class MainActivity : AppCompatActivity() {
         }
         val items = cards.map { c -> c.title + " · " + c.subtitle }.toTypedArray()
         val dialog = AlertDialog.Builder(this)
-            .setTitle("本地曲库推荐")
+            .setTitle("官方曲库推荐（备用）")
             .setItems(items, DialogInterface.OnClickListener { _, which -> openHomeCard(cards[which]) })
             .setNegativeButton("关闭", null)
             .create()
@@ -10158,11 +10160,12 @@ class MainActivity : AppCompatActivity() {
                     homeBannerTitleViews[i]?.text = c.title
                     homeBannerSubViews[i]?.text = c.subtitle
                 }
-                // 本地推荐入口行：有本地推荐卡（官方+本地并用）才显示；隐藏时焦点照旧直下底栏。
+                // 官方备用推荐行：三张主卡已是多聚本地真实主题，官方仅作兜底补充单独一行；
+                // 隐藏时焦点照旧直下底栏。
                 homeLocalRow?.let { row ->
                     row.visibility = if (localCards.isEmpty()) View.GONE else View.VISIBLE
-                    row.text = if (localCards.isEmpty()) "本地推荐"
-                    else "本地推荐 · " + localCards.take(3).joinToString(" / ") { it.title }
+                    row.text = if (localCards.isEmpty()) "官方推荐"
+                    else "官方推荐 · " + localCards.take(3).joinToString(" / ") { it.title }
                     homeBannerDance?.nextFocusDownId =
                         if (localCards.isEmpty()) R.id.btn_bottom_exit else R.id.home_local_row
                     btnBottomExit?.nextFocusUpId =
@@ -11827,7 +11830,34 @@ class MainActivity : AppCompatActivity() {
                     target.invalidate()
                 }
             }
+        } else {
+            // D1：进入子页后焦点可能悬空（原首页元素已 GONE），主动落到歌曲列表首行，
+            // 保证遥控一进子页就能直接选歌，而不是「按方向键没反应」。
+            ensureSongListFocus(list)
         }
+    }
+
+    /** 焦点悬空或落在已隐藏视图时，把焦点补落到子页歌曲列表首个可聚焦行。 */
+    private fun ensureSongListFocus(list: ListView) {
+        if (homeLayout?.visibility == View.VISIBLE || visibleSongs.isEmpty()) return
+        val cur = window.decorView.findFocus()
+        if (cur != null && cur.isShown && cur.isEnabled) return
+        list.post {
+            if (homeLayout?.visibility == View.VISIBLE || visibleSongs.isEmpty()) return@post
+            val now = window.decorView.findFocus()
+            if (now != null && now.isShown && now.isEnabled) return@post
+            val firstFocusable = list.getChildAt(0)?.let(::findFirstFocusableIn)
+            if (firstFocusable != null && firstFocusable.requestFocus()) return@post
+            list.requestFocus()
+        }
+    }
+
+    private fun findFirstFocusableIn(root: View): View? {
+        if (root.isFocusable && root.visibility == View.VISIBLE && root.isEnabled) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) findFirstFocusableIn(root.getChildAt(i))?.let { return it }
+        }
+        return null
     }
 
     private fun findViewByFocusMarker(root: View, marker: String): View? {
@@ -12382,37 +12412,10 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
-        val homeDirection = homeLayout?.visibility == View.VISIBLE && currentPage == "首页" &&
-            (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN)
-        if (homeDirection) {
-            val focused = window.decorView.findFocus()
-            val reverseTarget = lastHomeFocusSource
-            if (focused === lastHomeFocusTarget && code == lastHomeFocusReverseKey &&
-                reverseTarget?.isAttachedToWindow == true && reverseTarget.isShown && reverseTarget.isEnabled
-            ) {
-                if (reverseTarget.requestFocus()) {
-                    lastHomeFocusSource = focused
-                    lastHomeFocusTarget = reverseTarget
-                    lastHomeFocusReverseKey = oppositeDpadKey(code)
-                    return true
-                }
-                clearHomeFocusTransition()
-            }
-
-            val handled = super.dispatchKeyEvent(event)
-            main.post {
-                val destination = window.decorView.findFocus()
-                if (focused != null && destination != null && destination !== focused &&
-                    homeLayout?.visibility == View.VISIBLE && currentPage == "首页"
-                ) {
-                    lastHomeFocusSource = focused
-                    lastHomeFocusTarget = destination
-                    lastHomeFocusReverseKey = oppositeDpadKey(code)
-                }
-            }
-            return handled
-        }
+        // D2：首页四向导航完全交由 configureTvFocusNavigation() 建立的 nextFocus* 焦点链处理。
+        // 原先的「反向焦点恢复」会在按反方向键时强制把焦点弹回上次来源，与卡片自环叠加后
+        // 造成遥控方向键被弹回、看起来「按了没反应」，故移除该反弹逻辑。
+        clearHomeFocusTransition()
         return super.dispatchKeyEvent(event)
     }
 

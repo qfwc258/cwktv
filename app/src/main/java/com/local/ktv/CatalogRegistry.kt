@@ -37,7 +37,7 @@ data class CatalogFields(
     val languages: List<String> = emptyList(),
     val operaGenres: List<String> = emptyList(),
     val homeCards: List<CatalogHomeCard> = emptyList(),
-    /** 本地曲库推荐卡：官方+本地并用时另开一行入口展示（官方 3 张保底不再被本地卡占位）。 */
+    /** 次行备用推荐卡：多聚本地 3 张主卡保底后，官方 Muse 推荐卡另开一行作兜底入口。 */
     val localCards: List<CatalogHomeCard> = emptyList(),
 )
 
@@ -242,6 +242,8 @@ object CatalogRegistry {
                 built.add(Source(e.path, e.name, "local", live, live.songCount()))
             }
         }
+        // 多聚本地曲库为主力排在前面，官方 Muse 退居兜底；权重交错仍按 kind 保证 2:1。
+        built.sortByDescending { if (it.kind == "local") 1 else 0 }
         sources = built
         cacheEpoch++
         // 切库/删库后立即释放旧代次的合并结果缓存，避免大对象滞留导致电视盒 OOM。
@@ -497,7 +499,12 @@ object CatalogRegistry {
         val on = entries.filter { it.enabled }
         if (on.isEmpty()) return "当前：无启用曲库 · 点击选择/添加"
         val names = on.joinToString(" + ") { it.name }
-        return "已启用 ${on.size} 个：$names"
+        val hasLocal = on.any { it.kind == "local" }
+        val hasOfficial = on.any { it.kind == "official" }
+        val role = if (hasLocal && hasOfficial) "多聚本地为主(2:1) · 官方兜底"
+        else if (hasLocal) "多聚本地为主力"
+        else "官方 Muse（建议添加多聚本地曲库作为主力）"
+        return "已启用 ${on.size} 个：$names\n$role"
     }
 
     fun statusSummary(): String =
@@ -543,34 +550,46 @@ object CatalogRegistry {
         return value
     }
 
-    /** 按库交错轮询合并去重，分页与总数均以此为准。 */
+    /**
+     * 交错权重：多聚本地曲库为主力，每轮取 2 条；官方 Muse 仅作兜底补充，每轮取 1 条。
+     * 生效于所有歌曲/歌手/榜单/字典交错链路，本地内容从第一页即占约 2/3 配额。
+     */
+    private fun sourceWeight(src: Source): Int = if (src.kind == "local") 2 else 1
+
+    /** 按库加权交错轮询合并去重（本地 2 : 官方 1），分页与总数均以此为准。 */
     private fun mergedSongs(cacheKey: String, fetch: (Source) -> MutableList<Song>): List<Song> =
         cached(CacheKey(cacheEpoch, "songs", listOf(cacheKey))) {
             val perSource = sources.map { src ->
                 src to runCatching { fetch(src) }.getOrDefault(mutableListOf())
             }
             val best = LinkedHashMap<String, Song>()
-            val maxRows = perSource.maxOfOrNull { it.second.size } ?: 0
-            // 官方 Muse 与每个本地多聚曲库按各自名次交替进入结果, 保证首页歌星/歌名/
-            // 排行榜/分类/新歌榜各入口从第一页就均衡包含本地曲库歌曲。
-            // 原先按 playCount 全局排序时, 官方库 hot_score 可达 21 亿而本地库仅几千,
-            // 本地歌曲全被挤到队尾, 首页实际看不到本地曲库内容。
-            for (row in 0 until maxRows) {
+            val cursors = HashMap<Source, Int>()
+            // 各源独立游标按权重推进：本地每轮进 2 条、官方每轮进 1 条。
+            // 原先按 playCount 全局排序时官方 hot_score 可达 21 亿，本地歌曲全被挤到队尾；
+            // 之后 1:1 交错仍让抽风的官方占一半，现改为本地为主 2:1，官方仅兜底。
+            while (true) {
+                var advanced = false
                 for ((src, list) in perSource) {
-                    if (row >= list.size) continue
-                    val item = list[row]
-                    if (item.catalogPath == null) item.catalogPath = src.path
-                    val k = songKey(item)
-                    val cur = best[k]
-                    if (cur == null) {
-                        best[k] = item
-                    } else if (directScore(item) > directScore(cur)) {
-                        best[k] = item
-                        addFallback(item, cur)
-                    } else {
-                        addFallback(cur, item)
+                    val from = cursors[src] ?: 0
+                    val to = minOf(from + sourceWeight(src), list.size)
+                    for (row in from until to) {
+                        advanced = true
+                        val item = list[row]
+                        if (item.catalogPath == null) item.catalogPath = src.path
+                        val k = songKey(item)
+                        val cur = best[k]
+                        if (cur == null) {
+                            best[k] = item
+                        } else if (directScore(item) > directScore(cur)) {
+                            best[k] = item
+                            addFallback(item, cur)
+                        } else {
+                            addFallback(cur, item)
+                        }
                     }
+                    cursors[src] = to
                 }
+                if (!advanced) break
             }
             best.values.toList()
         }
@@ -580,16 +599,25 @@ object CatalogRegistry {
         fetch: (Source) -> MutableList<Array<String?>>,
     ): List<Array<String?>> =
         cached(CacheKey(cacheEpoch, "rows", listOf(cacheKey))) {
-            val perSource = sources.map { runCatching { fetch(it) }.getOrDefault(mutableListOf()) }
+            val perSource = sources.map { src ->
+                src to runCatching { fetch(src) }.getOrDefault(mutableListOf())
+            }
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
-            val maxRows = perSource.maxOfOrNull { it.size } ?: 0
-            for (row in 0 until maxRows) {
-                for (list in perSource) {
-                    if (row >= list.size) continue
-                    val item = list[row]
-                    if (seen.add(rowKey(item))) out.add(item)
+            val cursors = HashMap<Source, Int>()
+            while (true) {
+                var advanced = false
+                for ((src, list) in perSource) {
+                    val from = cursors[src] ?: 0
+                    val to = minOf(from + sourceWeight(src), list.size)
+                    for (row in from until to) {
+                        advanced = true
+                        val item = list[row]
+                        if (seen.add(rowKey(item))) out.add(item)
+                    }
+                    cursors[src] = to
                 }
+                if (!advanced) break
             }
             out
         }
@@ -663,43 +691,46 @@ object CatalogRegistry {
     ) {
         private val buffers = Array(sources.size) { ArrayList<T>() }
         private val exhausted = BooleanArray(sources.size)
-        private var nextRow = 0
+        /** 各源独立消费游标；多聚本地为主每轮取 2 条、官方 Muse 兜底每轮取 1 条。 */
+        private val cursors = IntArray(sources.size)
+        private val weights = IntArray(sources.size) { if (sources[it].kind == "local") 2 else 1 }
         private val index = HashMap<String, Int>()
         val items = ArrayList<T>()
 
         @Synchronized
         fun ensure(need: Int): List<T> {
             while (items.size < need) {
+                var advanced = false
                 for (i in sources.indices) {
-                    while (!exhausted[i] && buffers[i].size <= nextRow) {
+                    val want = cursors[i] + weights[i]
+                    while (!exhausted[i] && buffers[i].size < want) {
                         val more = runCatching { fetch(sources[i], buffers[i].size, batch) }
                             .getOrDefault(mutableListOf())
                         if (more.isEmpty()) exhausted[i] = true else buffers[i].addAll(more)
                     }
-                }
-                var advanced = false
-                for (i in sources.indices) {
-                    if (nextRow >= buffers[i].size) continue
-                    advanced = true
-                    val item = buffers[i][nextRow]
-                    onPick(item, sources[i])
-                    val k = itemKey(item)
-                    val at = index[k]
-                    if (at == null) {
-                        index[k] = items.size
-                        items.add(item)
-                    } else {
-                        val cur = items[at]
-                        if (better(item, cur)) {
-                            items[at] = item
-                            onConflict(item, cur)
+                    val end = minOf(want, buffers[i].size)
+                    for (c in cursors[i] until end) {
+                        advanced = true
+                        val item = buffers[i][c]
+                        onPick(item, sources[i])
+                        val k = itemKey(item)
+                        val at = index[k]
+                        if (at == null) {
+                            index[k] = items.size
+                            items.add(item)
                         } else {
-                            onConflict(cur, item)
+                            val cur = items[at]
+                            if (better(item, cur)) {
+                                items[at] = item
+                                onConflict(item, cur)
+                            } else {
+                                onConflict(cur, item)
+                            }
                         }
                     }
+                    cursors[i] = end
                 }
                 if (!advanced) break
-                nextRow++
             }
             return items
         }
@@ -884,7 +915,7 @@ object CatalogRegistry {
      *
      * 关键：不再按 playCount 全局排序。官方库 hot_score 可达 21 亿而本地库仅几千，
      * 全局排序会让本地歌曲永远沉底，首页搜索/热歌/歌手关键词实际搜不到本地曲库。
-     * 改为与 [mergedSongs] 一致的逐库交错，保证官方 1 条、本地 1 条均衡出现。
+     * 改为与 [mergedSongs] 一致的本地 2 : 官方 1 加权交错，本地曲库为主力、官方仅兜底。
      */
     private fun quickInterleave(
         cacheKey: CacheKey,
@@ -892,29 +923,36 @@ object CatalogRegistry {
         fetch: (Source) -> MutableList<Song>,
     ): MutableList<Song> = cached(cacheKey) {
         val perSource = sources.map { src ->
-            val rows = runCatching { fetch(src) }.getOrDefault(mutableListOf())
-            rows.forEach { if (it.catalogPath == null) it.catalogPath = src.path }
-            rows
+            src to runCatching { fetch(src) }.getOrDefault(mutableListOf()).also { rows ->
+                rows.forEach { if (it.catalogPath == null) it.catalogPath = src.path }
+            }
         }
         val best = LinkedHashMap<String, Song>()
-        val maxRows = perSource.maxOfOrNull { it.size } ?: 0
-        for (row in 0 until maxRows) {
-            for (rows in perSource) {
-                if (row >= rows.size) continue
-                val item = rows[row]
-                val k = songKey(item)
-                val cur = best[k]
-                if (cur == null) {
-                    best[k] = item
-                } else if (directScore(item) > directScore(cur)) {
-                    best[k] = item
-                    addFallback(item, cur)
-                } else {
-                    addFallback(cur, item)
+        val cursors = HashMap<Source, Int>()
+        while (best.size < take) {
+            var advanced = false
+            for ((src, rows) in perSource) {
+                val from = cursors[src] ?: 0
+                val to = minOf(from + sourceWeight(src), rows.size)
+                for (row in from until to) {
+                    advanced = true
+                    val item = rows[row]
+                    val k = songKey(item)
+                    val cur = best[k]
+                    if (cur == null) {
+                        best[k] = item
+                    } else if (directScore(item) > directScore(cur)) {
+                        best[k] = item
+                        addFallback(item, cur)
+                    } else {
+                        addFallback(cur, item)
+                    }
+                    if (best.size >= take) break
                 }
+                cursors[src] = to
                 if (best.size >= take) break
             }
-            if (best.size >= take) break
+            if (!advanced) break
         }
         best.values.take(take).toList()
     }.toMutableList()
@@ -999,15 +1037,24 @@ object CatalogRegistry {
             }
             val seen = HashSet<String>()
             val out = ArrayList<Array<String?>>()
-            // 逐库交错取歌手，避免官方库占满 take 名额导致「歌星直达」看不到本地曲库歌手。
-            for (row in 0 until perSource) {
-                for (rows in perSourceRows) {
-                    if (row >= rows.size) continue
-                    val item = rows[row]
-                    if (seen.add(singerRowKey(item))) out.add(item)
+            // 本地 2 : 官方 1 加权交错取歌手，保证「歌星直达」以本地曲库歌手为主力。
+            val cursors = IntArray(sources.size)
+            while (out.size < take) {
+                var advanced = false
+                for (i in sources.indices) {
+                    val rows = perSourceRows.getOrNull(i).orEmpty()
+                    val from = cursors[i]
+                    val to = minOf(from + sourceWeight(sources[i]), rows.size)
+                    for (row in from until to) {
+                        advanced = true
+                        val item = rows[row]
+                        if (seen.add(singerRowKey(item))) out.add(item)
+                        if (out.size >= take) break
+                    }
+                    cursors[i] = to
                     if (out.size >= take) break
                 }
-                if (out.size >= take) break
+                if (!advanced) break
             }
             out.take(take).toMutableList()
         }.toMutableList()
@@ -1051,23 +1098,30 @@ object CatalogRegistry {
                     .getOrDefault(mutableListOf())
             }
             val best = LinkedHashMap<String, Song>()
-            val maxRows = perSource.maxOfOrNull { it.second.size } ?: 0
-            for (row in 0 until maxRows) {
+            val cursors = HashMap<Source, Int>()
+            while (true) {
+                var advanced = false
                 for ((src, list) in perSource) {
-                    if (row >= list.size) continue
-                    val item = list[row]
-                    if (item.catalogPath == null) item.catalogPath = src.path
-                    val k = songKey(item)
-                    val cur = best[k]
-                    if (cur == null) {
-                        best[k] = item
-                    } else if (directScore(item) > directScore(cur)) {
-                        best[k] = item
-                        addFallback(item, cur)
-                    } else {
-                        addFallback(cur, item)
+                    val from = cursors[src] ?: 0
+                    val to = minOf(from + sourceWeight(src), list.size)
+                    for (row in from until to) {
+                        advanced = true
+                        val item = list[row]
+                        if (item.catalogPath == null) item.catalogPath = src.path
+                        val k = songKey(item)
+                        val cur = best[k]
+                        if (cur == null) {
+                            best[k] = item
+                        } else if (directScore(item) > directScore(cur)) {
+                            best[k] = item
+                            addFallback(item, cur)
+                        } else {
+                            addFallback(cur, item)
+                        }
                     }
+                    cursors[src] = to
                 }
+                if (!advanced) break
             }
             best.values.take(limit).toList()
         }.toMutableList()
@@ -1174,7 +1228,7 @@ object CatalogRegistry {
      * 本地曲库在「官方榜单/歌单 ID」下应贡献的歌曲。
      * 本地虚拟 ID（duoju_*）直接用本库数据；官方 ID 则反查官方歌单名，
      * 按主题（新歌榜/热歌榜/戏曲/广场舞/语种…）取本地同主题歌曲注入，
-     * 与官方结果在 [mergedSongs] 中按 1:1 交错，解决「排行榜与首页各入口无本地内容」。
+     * 与官方结果在 [pagedSongs] 中按本地 2 : 官方 1 加权交错，解决「排行榜与首页各入口无本地内容」。
      */
     private fun localPlaylistSongs(
         local: LocalCatalogDb,
@@ -1206,32 +1260,43 @@ object CatalogRegistry {
         return if (q.isEmpty()) local.countThemeSongs(theme) else local.countSearchThemeSongs(theme, keyword)
     }
 
-    /** 按库 1:1 交错合并字符串字典（去重、保序）。 */
-    private fun interleaveStringLists(lists: List<List<String>>): List<String> {
+    /** 按本地 2 : 官方 1 加权交错合并字符串字典（去重、保序）。 */
+    private fun interleaveStringLists(lists: List<List<String>>, weights: List<Int>): List<String> {
         val out = ArrayList<String>()
         val seen = HashSet<String>()
-        val max = lists.maxOfOrNull { it.size } ?: 0
-        for (i in 0 until max) {
-            for (list in lists) {
-                if (i >= list.size) continue
-                val v = list[i].trim()
-                if (v.isNotEmpty() && seen.add(v.lowercase(Locale.ROOT))) out.add(v)
+        val cursors = IntArray(lists.size)
+        while (true) {
+            var advanced = false
+            for (i in lists.indices) {
+                val list = lists[i]
+                val from = cursors[i]
+                val to = minOf(from + (weights.getOrNull(i) ?: 1), list.size)
+                for (j in from until to) {
+                    advanced = true
+                    val v = list[j].trim()
+                    if (v.isNotEmpty() && seen.add(v.lowercase(Locale.ROOT))) out.add(v)
+                }
+                cursors[i] = to
             }
+            if (!advanced) break
         }
         return out
     }
 
-    /** 轻量歌手分组字典：按库 1:1 交错合并真实地区/性别字典，不触发 COUNT。 */
+    /** 轻量歌手分组字典：本地 2 : 官方 1 加权交错真实地区/性别字典，不触发 COUNT。 */
     fun singerGroups(): List<String> = withRead {
-        interleaveStringLists(sources.map { src ->
-            runCatching { src.on({ it.singerGroups() }, { it.singerGroups() }) }.getOrDefault(emptyList())
-        })
+        interleaveStringLists(
+            sources.map { src ->
+                runCatching { src.on({ it.singerGroups() }, { it.singerGroups() }) }.getOrDefault(emptyList())
+            },
+            sources.map(::sourceWeight),
+        )
     }
 
     /**
-     * 首页「字段名」聚合字典：把所有启用曲库的真实字典表按 1:1 交错合并，
-     * 使首页推荐卡、歌手分组、榜单、标签组、语种、剧种名称随曲库字段而变。
-     * 纯本地模式只用本地多聚库字段；官方+本地并用时两者真实字段各占约一半。
+     * 首页「字段名」聚合字典：把所有启用曲库的真实字典表按本地 2 : 官方 1 加权交错合并，
+     * 使首页推荐卡、歌手分组、榜单、标签组、语种、剧种名称随曲库字段而变，且以多聚本地为主力。
+     * 纯本地模式只用本地多聚库字段；官方+本地并用时本地占约 2/3，官方仅作兜底补充。
      * 每个引擎只读取一次 [CatalogFields]，避免本地库重复跑大量 COUNT 查询。
      */
     fun fields(): CatalogFields = withRead {
@@ -1239,19 +1304,20 @@ object CatalogRegistry {
             val perSource = sources.map { src ->
                 runCatching { src.on({ it.fields() }, { it.fields() }) }.getOrDefault(CatalogFields())
             }
-            val singerGroups = interleaveStringLists(perSource.map { it.singerGroups })
-            val rankNames = interleaveStringLists(perSource.map { it.rankNames })
-            val tagGroups = interleaveStringLists(perSource.map { it.tagGroups })
-            val languages = interleaveStringLists(perSource.map { it.languages })
-            val operaGenres = interleaveStringLists(perSource.map { it.operaGenres })
-            // 首页推荐卡（方案 A）：官方 3 张保底，本地推荐卡单独一行入口（localCards）。
-            // 官方卡不足 3 张时用本地卡补足；纯本地模式则首页仍直接用本地卡。
-            val officialCards = ArrayList<CatalogHomeCard>()
+            val weights = sources.map(::sourceWeight)
+            val singerGroups = interleaveStringLists(perSource.map { it.singerGroups }, weights)
+            val rankNames = interleaveStringLists(perSource.map { it.rankNames }, weights)
+            val tagGroups = interleaveStringLists(perSource.map { it.tagGroups }, weights)
+            val languages = interleaveStringLists(perSource.map { it.languages }, weights)
+            val operaGenres = interleaveStringLists(perSource.map { it.operaGenres }, weights)
+            // 首页推荐卡：多聚本地 3 张保底（主力），官方推荐卡单独一行入口（localCards 字段复用为「官方推荐行」）。
+            // 本地卡不足 3 张时用官方卡补足；纯本地模式则首页仍直接用本地卡。
             val localCards = ArrayList<CatalogHomeCard>()
+            val officialCards = ArrayList<CatalogHomeCard>()
             val seenTitles = HashSet<String>()
             sources.forEachIndexed { idx, src ->
                 val list = perSource.getOrNull(idx)?.homeCards.orEmpty()
-                val target = if (src.kind == "official") officialCards else localCards
+                val target = if (src.kind == "local") localCards else officialCards
                 for (card in list) {
                     if (card.title.isNotEmpty() && seenTitles.add(card.title.lowercase(Locale.ROOT))) {
                         target.add(card)
@@ -1259,19 +1325,19 @@ object CatalogRegistry {
                 }
             }
             val cards = ArrayList<CatalogHomeCard>()
-            if (officialCards.isNotEmpty()) {
-                cards.addAll(officialCards.take(3))
+            if (localCards.isNotEmpty()) {
+                cards.addAll(localCards.take(3))
                 if (cards.size < 3) {
-                    for (card in localCards) {
+                    for (card in officialCards) {
                         if (cards.size >= 3) break
                         if (cards.none { it.title.equals(card.title, ignoreCase = true) }) cards.add(card)
                     }
                 }
             } else {
-                cards.addAll(localCards.take(3))
+                cards.addAll(officialCards.take(3))
             }
-            val localRow = if (officialCards.isNotEmpty()) localCards else emptyList()
-            listOf(CatalogFields(singerGroups, rankNames, tagGroups, languages, operaGenres, cards, localRow))
+            val officialRow = if (localCards.isNotEmpty()) officialCards else emptyList()
+            listOf(CatalogFields(singerGroups, rankNames, tagGroups, languages, operaGenres, cards, officialRow))
         }.first()
     }
 

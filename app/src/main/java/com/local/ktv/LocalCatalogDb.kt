@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import org.json.JSONArray
@@ -69,15 +70,26 @@ internal val URL_COLS = arrayOf(
         "filepath", "local_path", "file", "filename", "path",
     )
     private val PREFERRED_TABLES = arrayOf("song", "songs", "ktv_song", "song_list", "music", "ktv", "media")
+    /** 明确排除的辅助/字典表：fallback 选主表时绝不误选它们（这些表也含 name 列）。 */
+    private val EXCLUDED_TABLES = setOf(
+        "singer", "singers", "singer_form", "singer_region", "song_language", "song_type",
+        "song_category", "song_singer", "song_module", "song_module_item", "song_heat",
+        "local_song_heat", "song_download", "image_score", "music_score", "global_confs",
+        "playlist", "playlists", "tag_group", "tag_groups", "android_metadata",
+    )
     private val SINGER_NAME_COLS = arrayOf("singer_names", "singer", "singer_name", "artist")
     private val SINGER_PINYIN_COLS = arrayOf(
         "singer_pinyin", "singer_cap", "singer_full", "singer_initials", "singer_spell",
         "pinyin", "pinyin_full", "spell", "spell_full", "initials", "py", "jp", "abbr",
     )
-    private val SINGER_SPLIT = Regex("[,，;；/、|]+")
+    /** 与多聚 Core.java 一致：歌手名分隔符含 & 与 +（样本库 singer_names 用 + 连接）。 */
+    private val SINGER_SPLIT = Regex("[,，;；/、|&+]+")
     private val STD_LANGS = arrayOf("国语", "粤语", "闽南语", "英语", "日语", "韩语")
+    /** 真实多聚库 song_language 表 ID 映射（缺表兜底时防止全库语种错位）。 */
     private val LANG_FALLBACK = arrayOf(
-        "1" to "国语", "2" to "粤语", "3" to "闽南语", "4" to "英语", "5" to "日语", "6" to "韩语",
+        "1" to "藏语", "2" to "国语", "3" to "韩语", "4" to "日语", "5" to "闽南语",
+        "6" to "英语", "7" to "粤语", "8" to "其他", "9" to "马来语", "10" to "泰语",
+        "11" to "印尼语", "12" to "越语",
     )
     private val MEDIA_EXTS = arrayOf(
         ".mkv", ".mp4", ".m4v", ".ts", ".webm", ".avi", ".mov", ".mp3", ".m4a", ".flac",
@@ -274,6 +286,44 @@ class LocalCatalogDb(private val initialPath: String = "") {
      * 多聚 song.singer_names 存的是「歌手名字符串」(可多名用分隔符并列),
      * 而 song_singer 关联表为空, 因此歌手列表/分组/拼音检索必须走 singer 表。
      */
+    /** 与多聚 Core.java 一致的歌手性别/地区归一化，保证异版本库分组不落空、标签统一。 */
+    private fun singerTypeLabel(v: String): String = when (v.trim()) {
+        "1", "男", "male", "M", "male singer" -> "男"
+        "2", "女", "female", "F", "female singer" -> "女"
+        "3", "组合", "乐队", "group", "组合/乐队" -> "组合"
+        else -> v.trim()
+    }
+
+    private fun singerAreaLabel(v: String): String = when (v.trim()) {
+        "内地", "中国大陆", "大陆", "Mainland" -> "大陆"
+        "港台", "中国港台", "香港", "台湾", "中国香港", "中国台湾", "港澳台" -> "港台"
+        "中国", "华语" -> "中国"
+        "外国", "国外", "海外", "欧美", "日韩", "日本", "韩国", "外语" -> "外国"
+        else -> v.trim()
+    }
+
+    /** 与多聚 Core.java 一致：优先读 global_confs.cdn_path，缺省回退默认 CDN 前缀。 */
+    private fun singerCdnPath(): String {
+        var path = ""
+        val db = database ?: return "https://pub.mcdn.cherryonline.cn/"
+        if (hasTable("global_confs")) runCatching {
+            db.rawQuery("SELECT cdn_path FROM global_confs WHERE cdn_path IS NOT NULL AND TRIM(cdn_path)<>'' LIMIT 1", null)
+                .use { c -> if (c.moveToFirst()) path = str(c, 0) }
+        }
+        if (path.isBlank()) path = "https://pub.mcdn.cherryonline.cn/"
+        path = path.trim()
+        return if (path.endsWith("/")) path else "$path/"
+    }
+
+    private fun resolveSingerImageUrl(image: String, cdnPath: String): String {
+        val v = image.trim()
+        if (v.isEmpty()) return ""
+        if (v.startsWith("/") || v.startsWith("file://")) return v
+        val url = if (v.startsWith("http://") || v.startsWith("https://")) v
+        else cdnPath + Uri.encode(v, "/")
+        return if (url.contains('?')) url else "$url?imageView2/1/w/100/h/100/q/95!/format/webp"
+    }
+
     private fun loadSingerMetaLocked() {
         singerTable = ""
         singerCols.clear()
@@ -281,9 +331,10 @@ class LocalCatalogDb(private val initialPath: String = "") {
         singerRegionNameById.clear(); singerRegionIdsByName.clear()
         singerMetaLoaded = false
         val db = database ?: return
+        // 兼容 singer / singers 两种歌手表命名。
         val table = runCatching {
             db.rawQuery(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='singer' COLLATE NOCASE", null,
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('singer','singers') COLLATE NOCASE", null,
             ).use { c -> if (c.moveToFirst()) c.getString(0) else "" }
         }.getOrDefault("")
         if (table.isEmpty()) return
@@ -303,25 +354,34 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val formKey = arrayOf("form_id", "form", "sex_id", "sex", "gender_id", "gender", "type_id")
             .firstOrNull { sc.containsKey(it) }
         if (formKey != null && formKey != "form_id") sc["form_id"] = sc[formKey]!!
+        // 条件性识别歌手头像列（样本库无此列，仅真机新版多聚库生效）。
+        val imgKey = arrayOf("image", "avatar", "photo", "pic", "img", "cover", "head_img", "singer_img")
+            .firstOrNull { sc.containsKey(it) }
+        if (imgKey != null) sc["image"] = sc[imgKey]!!
         singerTable = table
         singerCols.putAll(sc)
         if (hasTable("singer_form")) runCatching {
             db.rawQuery("SELECT id, name FROM singer_form", null).use { c ->
                 while (c.moveToNext()) {
-                    val id = str(c, 0); val nm = str(c, 1)
-                    if (id.isEmpty() || nm.isEmpty()) continue
+                    val id = str(c, 0); val raw = str(c, 1)
+                    if (id.isEmpty() || raw.isEmpty()) continue
+                    val nm = singerTypeLabel(raw)
                     singerFormNameById[id] = nm
                     singerFormIdsByName.getOrPut(nm) { ArrayList() }.add(id)
+                    // 保留原始值别名，兼容按库内原名筛选。
+                    if (raw != nm) singerFormIdsByName.getOrPut(raw) { ArrayList() }.add(id)
                 }
             }
         }
         if (hasTable("singer_region")) runCatching {
             db.rawQuery("SELECT id, name FROM singer_region", null).use { c ->
                 while (c.moveToNext()) {
-                    val id = str(c, 0); val nm = str(c, 1)
-                    if (id.isEmpty() || nm.isEmpty()) continue
+                    val id = str(c, 0); val raw = str(c, 1)
+                    if (id.isEmpty() || raw.isEmpty()) continue
+                    val nm = singerAreaLabel(raw)
                     singerRegionNameById[id] = nm
                     singerRegionIdsByName.getOrPut(nm) { ArrayList() }.add(id)
+                    if (raw != nm) singerRegionIdsByName.getOrPut(raw) { ArrayList() }.add(id)
                 }
             }
         }
@@ -551,6 +611,28 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 }
             }
         }
+        // #6 文本分类回退：异版本库无 song_category/song_type 字典表时，从 song 表
+        // 的文本分类列（非纯数字）读 distinct 值，作为分类/曲风/主题入口，避免首页分类全空。
+        if (categoryListCache.isEmpty() && typeIdsByName.isEmpty()) {
+            val cTextCat = col("category", "type", "genre", "song_type", "song_category")
+                ?: col("class", "style", "tag")
+            if (cTextCat != null) runCatching {
+                val w = statusClause()
+                db.rawQuery(
+                    "SELECT DISTINCT CAST($cTextCat AS TEXT) FROM \"${songTable.replace("\"", "")}\"" +
+                        (if (w.isEmpty()) "" else " WHERE $w") +
+                        " AND CAST($cTextCat AS TEXT) NOT GLOB '[0-9]*' LIMIT 60",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val nm = str(c, 0)
+                        if (nm.isEmpty()) continue
+                        categoryListCache.add(nm)
+                        typeIdsByName.getOrPut(nm) { ArrayList() }.add(nm)
+                    }
+                }
+            }
+        }
     }
 
     private fun langName(v: String?): String {
@@ -742,6 +824,10 @@ class LocalCatalogDb(private val initialPath: String = "") {
         return result
     }
 
+    /** 转义 LIKE 通配符，避免歌名/歌手含 % 或 _ 时误匹配全表。 */
+    private fun likeEsc(s: String): String = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    private fun likeContains(s: String): String = "%${likeEsc(s)}%"
+
     private fun nameCondition(keyword: String, args: MutableList<String>): String {
         val columns = nameColumns()
         val cName = col("name", "title", "song_name") ?: columns.first()
@@ -749,23 +835,23 @@ class LocalCatalogDb(private val initialPath: String = "") {
         if (isLatinQuery(keyword)) {
             // 多聚 song.acronym 存歌名拼音首字母，前缀命中 song_acronym_index 索引。
             if (cAcr != null) {
-                args.add("${keyword.uppercase(Locale.ROOT)}%")
-                args.add("%$keyword%")
-                return "($cAcr LIKE ? OR $cName LIKE ?)"
+                args.add("${likeEsc(keyword.uppercase(Locale.ROOT))}%")
+                args.add(likeContains(keyword))
+                return "($cAcr LIKE ? ESCAPE '\\' OR $cName LIKE ? ESCAPE '\\')"
             }
             // 无拼音列的本地库：拼音简码（如 yywn）用内置首字母映射兜底。
             if (!hasNamePinyinCol()) {
                 val hits = pinyinMatches(keyword, cName, null, 150)
                 if (hits.isNotEmpty()) {
-                    val clauses = hits.map { "$cName LIKE ?" }
-                    hits.forEach { args.add("%$it%") }
+                    val clauses = hits.map { "$cName LIKE ? ESCAPE '\\'" }
+                    hits.forEach { args.add(likeContains(it)) }
                     return clauses.joinToString(" OR ", "(", ")")
                 }
             }
         }
-        val pattern = "%$keyword%"
+        val pattern = likeContains(keyword)
         columns.forEach { args.add(pattern) }
-        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
+        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ? ESCAPE '\\'" }
     }
 
     private fun singerCondition(keyword: String, args: MutableList<String>): String {
@@ -780,15 +866,15 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 pinyinMatches(keyword, cSinger, SINGER_SPLIT, 150)
             } else emptyList()
             if (hits.isNotEmpty()) {
-                val clauses = hits.map { "$cSinger LIKE ?" }
-                hits.forEach { args.add("%$it%") }
+                val clauses = hits.map { "$cSinger LIKE ? ESCAPE '\\'" }
+                hits.forEach { args.add(likeContains(it)) }
                 return clauses.joinToString(" OR ", "(", ")")
             }
         }
         if (columns.isEmpty()) return "0"
-        val pattern = "%$keyword%"
+        val pattern = likeContains(keyword)
         columns.forEach { args.add(pattern) }
-        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ?" }
+        return columns.joinToString(" OR ", "(", ")") { "$it LIKE ? ESCAPE '\\'" }
     }
 
     private fun languageCondition(language: String?, args: MutableList<String>): String {
@@ -804,25 +890,26 @@ class LocalCatalogDb(private val initialPath: String = "") {
         }
     }
 
-    /** 多聚分类筛选：song_category → song_type.category_id 映射到歌曲 type_id。 */
+    /** 多聚分类筛选：song_category → song_type.category_id 映射到歌曲 type_id；无字典表时按文本列匹配。 */
     private fun categoryCondition(cat: String, args: MutableList<String>): String {
-        val cType = col("type_id", "type", "category") ?: return ""
+        val cType = col("type_id", "type", "category", "genre_id") ?: return ""
         val ids = synchronized(metaLock) {
             if (!metaLoaded) ensureMetaLocked()
-            categoryTypeIds[cat].orEmpty().toList()
+            categoryTypeIds[cat].orEmpty().toList().ifEmpty { typeIdsByName[cat].orEmpty().toList() }
         }
         if (ids.isNotEmpty()) {
             ids.forEach { args.add(it) }
-            return "$cType IN (${ids.joinToString(",") { "?" }})"
+            return "CAST($cType AS TEXT) IN (${ids.joinToString(",") { "?" }})"
         }
         args.add("%$cat%")
-        return "$cType LIKE ?"
+        return "CAST($cType AS TEXT) LIKE ?"
     }
 
     private fun pageArgs(limit: Int, offset: Int) = arrayOf(limit.toString(), offset.toString())
+    /** 与多聚 Core.java 一致：热度列按 REAL 排序，rowid ASC 兜底保证同热度分页稳定不跳歌。 */
     private fun orderByHot(): String {
         val cHot = col("temperature", "hot", "play_count", "count", "local_heat", "heat", "sort")
-        return if (cHot == null) "rowid DESC" else "$cHot DESC"
+        return if (cHot == null) "rowid ASC" else "CAST($cHot AS REAL) DESC, rowid ASC"
     }
     private fun initials(value: String): String = buildString {
         value.forEach { ch ->
@@ -962,10 +1049,11 @@ class LocalCatalogDb(private val initialPath: String = "") {
         val cRegion = singerCols["region_id"]
         val cForm = singerCols["form_id"]
         if (cRegion != null && !area.isNullOrEmpty()) {
-            val ids = when (area) {
+            val normArea = singerAreaLabel(area)
+            val ids = when (normArea) {
                 "中国" -> singerRegionIdsByName["大陆"].orEmpty() + singerRegionIdsByName["港台"].orEmpty()
-                "外国", "国外" -> singerRegionIdsByName["国外"].orEmpty()
-                else -> singerRegionIdsByName[area].orEmpty()
+                "外国" -> singerRegionIdsByName["外国"].orEmpty() + singerRegionIdsByName["国外"].orEmpty()
+                else -> singerRegionIdsByName[normArea].orEmpty()
             }.ifEmpty {
                 when (area) {
                     "大陆" -> listOf("1")
@@ -1005,10 +1093,12 @@ class LocalCatalogDb(private val initialPath: String = "") {
             // 多聚 singer.id 即导入热度序(周杰伦/凤凰传奇/郑源…)，按 id 排序首屏为热门歌手；
             // 若按 acronym 排序则首屏全是 A1 TRIP 等冷门英文名，观感与官方库不一致。
             val cId = singerCols["id"]
+            val cImg = singerCols["image"]
             val order = if (cId != null) "$cId ASC" else "$cName COLLATE NOCASE"
-            val sql = "SELECT $cName FROM \"$singerTable\"" +
+            val sql = "SELECT $cName${if (cImg != null) ", $cImg" else ""} FROM \"$singerTable\"" +
                 (if (where.isEmpty()) "" else " WHERE $where") +
                 " ORDER BY $order LIMIT ? OFFSET ?"
+            val cdn = if (cImg != null) singerCdnPath() else ""
             return synchronized(this) {
                 val db = database?.takeIf { it.isOpen } ?: return@synchronized mutableListOf()
                 runCatching {
@@ -1016,7 +1106,9 @@ class LocalCatalogDb(private val initialPath: String = "") {
                         buildList {
                             while (c.moveToNext()) {
                                 val n = str(c, 0)
-                                if (n.isNotEmpty()) add(arrayOf<String?>(n, n, "", "", "0", null))
+                                if (n.isEmpty()) continue
+                                val img = if (cImg != null) resolveSingerImageUrl(str(c, 1), cdn) else ""
+                                add(arrayOf<String?>(n, n, img, "", "0", null))
                             }
                         }.toMutableList()
                     }
@@ -1836,21 +1928,32 @@ class LocalCatalogDb(private val initialPath: String = "") {
         for (prefix in PREFERRED_TABLES) {
             for (t in tables) if (t.equals(prefix, ignoreCase = true)) return t
         }
+        // 显式排除全部辅助/字典表；对剩余候选按「列完整度 + 行数」打分选主表，
+        // 防止异版本主表改名时误选 image_score/music_score/song_module_item 等含 name 列的小表。
+        val essential = arrayOf("name", "title", "song_name", "number", "singer_names", "singer", "url")
+        var bestTable = ""
+        var bestScore = -1L
         for (t in tables) {
-            if (t.startsWith("sqlite_") || t.equals("singer", true) || t.equals("song_type", true)) continue
-            val hasName = runCatching {
+            if (t.startsWith("sqlite_") || EXCLUDED_TABLES.contains(t.lowercase(Locale.ROOT))) continue
+            val colsOfTable = runCatching {
                 db.rawQuery("PRAGMA table_info(\"${t.replace("\"", "")}\")", null).use { c ->
-                    var hit = false
-                    while (c.moveToNext()) {
-                        val n = c.getString(1).lowercase(Locale.ROOT)
-                        if (n == "name" || n == "title" || n == "song_name") hit = true
-                    }
-                    hit
+                    val set = HashSet<String>()
+                    while (c.moveToNext()) set.add(c.getString(1).lowercase(Locale.ROOT))
+                    set
                 }
-            }.getOrDefault(false)
-            if (hasName) return t
+            }.getOrDefault(emptySet())
+            val nameHit = colsOfTable.any { it == "name" || it == "title" || it == "song_name" || it.contains("song") }
+            if (!nameHit) continue
+            val colScore = essential.count { colsOfTable.contains(it) } * 1_000_000L
+            val rowScore = runCatching {
+                db.rawQuery("SELECT COUNT(*) FROM \"${t.replace("\"", "")}\"", null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+            }.getOrDefault(0L).coerceAtMost(10_000_000L)
+            val score = colScore + rowScore
+            if (score > bestScore) { bestScore = score; bestTable = t }
         }
-        return ""
+        return bestTable
     }
 
     /** 返回曲库歌曲数；不可识别返回 -1。 */

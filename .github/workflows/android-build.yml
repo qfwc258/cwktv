@@ -92,7 +92,7 @@ jobs:
             sha="$(apksigner verify --print-certs "$f" | awk -F': ' '/SHA-256 digest/{print $2; exit}')"
             [ "$sha" = "$EXPECT_SHA" ] || { echo "签名指纹不匹配: $sha"; exit 1; }
             local abis
-            abis="$(unzip -l "$f" | grep -oE 'lib/(arm64-v8a|armeabi-v7a|armeabi|mips|mips64|x86|x86_64)/' | sort -u | tr '\n' ' ')"
+            abis="$(unzip -l "$f" | grep -oE 'lib/(arm64-v8a|armeabi-v7a|armeabi|mips|mips64|x86|x86_64)/' | sort -u | tr '\n' ' ' || true)"
             echo "-- native ABI: ${abis:-（无原生 so，系统 MediaPlayer 单轨）}"
             if [ -n "$abis" ]; then
               [ "$abis" = "lib/${expect_abi}/ " ] || { echo "ABI 不纯净: 期望仅 lib/${expect_abi}/，实际 $abis"; exit 1; }

@@ -232,7 +232,11 @@ final class KtvIcons {
             setIcon(key, color);
         }
 
+        private String lastSig = "";
         void setIcon(String key, int color) {
+            String sig = key + "|" + color;
+            if (sig.equals(lastSig)) return;
+            lastSig = sig;
             icon = new Icon(key, color, sizePx);
             invalidate();
         }

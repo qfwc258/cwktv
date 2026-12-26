@@ -657,6 +657,7 @@ final class KtvPage implements ModulePage {
         return g;
     }
 
+    private long lastGradientApplyAt;
     private void startCardGradients() {
         if (movingGradients.isEmpty()) return;
         if (cardGradientAnim == null) {
@@ -666,6 +667,10 @@ final class KtvPage implements ModulePage {
             cardGradientAnim.setRepeatMode(ValueAnimator.RESTART);
             cardGradientAnim.setInterpolator(new LinearInterpolator());
             cardGradientAnim.addUpdateListener(anim -> {
+                // 渐变周期长达 9 秒，限到约 20fps 即可，避免每帧 HSV 计算+全卡片重绘占满主线程
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - lastGradientApplyAt < 50L) return;
+                lastGradientApplyAt = now;
                 float t = (Float) anim.getAnimatedValue();
                 for (MovingGradient m : movingGradients) m.apply(t);
             });
@@ -736,9 +741,21 @@ final class KtvPage implements ModulePage {
         setLeadingIcon(v, key, C_WHITE, 15);
     }
 
+    private final Map<TextView, String> iconSigs = new java.util.WeakHashMap<>();
     private void setLeadingIcon(TextView v, String key, int color, int sizeDp) {
+        String sig = key + "|" + color + "|" + sizeDp;
+        if (sig.equals(iconSigs.get(v))) return;
+        iconSigs.put(v, sig);
         v.setCompoundDrawablesWithIntrinsicBounds(KtvIcons.drawable(key, color, dp(sizeDp)), null, null, null);
         v.setCompoundDrawablePadding(dp(5));
+    }
+
+    /** 文本无变化时不调用 setText，避免高频刷新触发 TextView 重排/重绘。 */
+    private void setTextIfChanged(TextView v, String s) {
+        if (v == null || s == null) return;
+        CharSequence cur = v.getText();
+        if (cur != null && cur.length() == s.length() && cur.toString().equals(s)) return;
+        v.setText(s);
     }
 
     private FrameLayout iconButton(String key, int wDp, int hDp, int iconDp, String tag, Runnable r) {
@@ -3731,29 +3748,30 @@ final class KtvPage implements ModulePage {
             qsize = Core.queue.size();
             nextName = Core.queue.isEmpty() ? "" : Core.queue.get(0).name;
         }
-        if (homeTipText != null) homeTipText.setText("当前：" + curName + "    下一首：" + (nextName.isEmpty() ? "无" : nextName));
+        setTextIfChanged(homeTipText, "当前：" + curName + "    下一首：" + (nextName.isEmpty() ? "无" : nextName));
         renderHomeQueue();
-        if (tipText != null) tipText.setText("当前: " + curName + "    下首: " + (nextName.isEmpty() ? "无" : nextName));
-        if (fsSongInfo != null) fsSongInfo.setText("当前: " + curName + "    下首: " + (nextName.isEmpty() ? "无" : nextName));
+        String tip = "当前: " + curName + "    下首: " + (nextName.isEmpty() ? "无" : nextName);
+        setTextIfChanged(tipText, tip);
+        setTextIfChanged(fsSongInfo, tip);
         if (queueBadge != null) {
-            queueBadge.setText(String.valueOf(qsize));
+            setTextIfChanged(queueBadge, String.valueOf(qsize));
             queueBadge.setVisibility(qsize > 0 ? View.VISIBLE : View.GONE);
         }
         boolean isPlaying = isPlayingSafe();
-        if (pausePill != null) { pausePill.setText(isPlaying ? "暂停" : "播放"); setLeadingIcon(pausePill, isPlaying ? "PAUSE" : "PLAY"); }
-        if (fsPauseText != null) fsPauseText.setText(isPlaying ? "暂停" : "播放");
+        if (pausePill != null) { setTextIfChanged(pausePill, isPlaying ? "暂停" : "播放"); setLeadingIcon(pausePill, isPlaying ? "PAUSE" : "PLAY"); }
+        setTextIfChanged(fsPauseText, isPlaying ? "暂停" : "播放");
         if (fsPauseIcon != null) fsPauseIcon.setIcon(isPlaying ? "PAUSE" : "PLAY", 0xF2FFFFFF);
-        if (vocalPill != null) { vocalPill.setText(Core.vocalOriginal ? "原唱" : "伴唱"); setLeadingIcon(vocalPill, Core.vocalOriginal ? "ORIGIN" : "ACCOMP"); }
-        if (fsVocalText != null) fsVocalText.setText(Core.vocalOriginal ? "原唱" : "伴唱");
+        if (vocalPill != null) { setTextIfChanged(vocalPill, Core.vocalOriginal ? "原唱" : "伴唱"); setLeadingIcon(vocalPill, Core.vocalOriginal ? "ORIGIN" : "ACCOMP"); }
+        setTextIfChanged(fsVocalText, Core.vocalOriginal ? "原唱" : "伴唱");
         if (fsVocalIcon != null) fsVocalIcon.setIcon(Core.vocalOriginal ? "ORIGIN" : "ACCOMP", 0xF2FFFFFF);
-        if (statusText != null) statusText.setText(Core.status + "｜" + (Core.vocalOriginal ? "原唱" : "伴唱") + "｜音量" + Core.volume + (Core.muted ? "｜已静音" : ""));
+        setTextIfChanged(statusText, Core.status + "｜" + (Core.vocalOriginal ? "原唱" : "伴唱") + "｜音量" + Core.volume + (Core.muted ? "｜已静音" : ""));
         if (bottomVolRing != null) bottomVolRing.setState(Core.volume, Core.muted);
         if (bottomVolIcon != null) bottomVolIcon.setIcon("MUTE", C_WHITE);
-        if (fsMuteText != null) fsMuteText.setText(Core.muted ? "已静音" : "静音");
+        setTextIfChanged(fsMuteText, Core.muted ? "已静音" : "静音");
         if (fsMuteIcon != null) fsMuteIcon.setIcon("MUTE", Core.muted ? C_RED : 0xF2FFFFFF);
         if (statusDot != null) statusDot.setTextColor(Core.hasDb() ? C_TEAL : 0xFFFFB03C);
-        if (tuneMuteBtn != null) tuneMuteBtn.setText(Core.muted ? "取消静音" : "静音");
-        if (tuneVolLabel != null) tuneVolLabel.setText("音量 " + Core.volume + "%" + (Core.muted ? "（已静音）" : ""));
+        setTextIfChanged(tuneMuteBtn, Core.muted ? "取消静音" : "静音");
+        setTextIfChanged(tuneVolLabel, "音量 " + Core.volume + "%" + (Core.muted ? "（已静音）" : ""));
     }
 
     private String fmtTime(long ms) {
@@ -3807,13 +3825,13 @@ final class KtvPage implements ModulePage {
                 Core.persistPlaybackState();
             }
             int pr = d > 0 ? (int) (p * 1000 / d) : 0;
-            if (fsSeekBar != null && !fsSeekBar.isPressed()) fsSeekBar.setProgress(pr);
-            if (fsTime != null) fsTime.setText(fmtTime(p) + " / " + fmtTime(d));
+            if (fsSeekBar != null && !fsSeekBar.isPressed() && fsSeekBar.getProgress() != pr) fsSeekBar.setProgress(pr);
+            setTextIfChanged(fsTime, fmtTime(p) + " / " + fmtTime(d));
             updateEndingMarquee(p, d);
             boolean playing = isPlayingSafe();
             Core.playing = playing;
-            if (pausePill != null) { pausePill.setText(playing ? "暂停" : "播放"); setLeadingIcon(pausePill, playing ? "PAUSE" : "PLAY"); }
-            if (fsPauseText != null) fsPauseText.setText(playing ? "暂停" : "播放");
+            if (pausePill != null) { setTextIfChanged(pausePill, playing ? "暂停" : "播放"); setLeadingIcon(pausePill, playing ? "PAUSE" : "PLAY"); }
+            setTextIfChanged(fsPauseText, playing ? "暂停" : "播放");
             if (fsPauseIcon != null) fsPauseIcon.setIcon(playing ? "PAUSE" : "PLAY", 0xF2FFFFFF);
         }
     }

@@ -6,7 +6,9 @@
 
 ## 本版改动
 
-1. **v0.3.12 修复遥控无法聚焦弹窗（下载曲库等确认弹窗）**：弹窗遮罩 `dim` 原先 `setFocusable(true)` 且为默认 `FOCUS_BEFORE_DESCENDANTS`，会抢在弹窗按钮之前拿焦点，同时未锁住底层页面焦点，导致方向键焦点被全屏遮罩吞掉或逃逸到被遮住的首页/设置页按钮上，表现为「遥控无法聚焦弹出窗口」。本版只改焦点链、不碰播放内核：① 遮罩改为不可聚焦、可点击、`FOCUS_AFTER_DESCENDANTS`，不再抢子按钮焦点；② 弹窗打开时锁住 `mainBox`/`fsLayer`/`fsChromeLayer` 的 `FOCUS_BLOCK_DESCENDANTS`，关闭时恢复原值并把焦点还给触发前的控件；③ 遮罩层拦截方向键，令焦点在弹窗内可聚焦按钮间循环，永不逃逸；④ 打开后延迟补一次首按钮聚焦，确保布局完成后焦点就位。下载曲库、退出确认、歌曲操作、调音、扫码等所有弹窗一并受益。
+1. **v0.3.13 运行流畅度优化（纯去重/降频，零功能变更）**：针对 TV 盒子上持续占用主线程的热点做定点优化，不动播放内核、焦点链与曲库查询。① **卡片渐变动画降频**：首页卡片流光原本跟随 ValueAnimator 每帧（~60fps）遍历所有渐变做 HSV 色值计算并触发全卡片重绘，9 秒周期无需如此高频，限到约 20fps（50ms 节流），视觉无差别、主线程负载降约 2/3；② **图标绘制去重**：`KtvIcons.IconView.setIcon` 与 `setLeadingIcon` 对相同图标键缓存签名，状态刷新不再反复 new Icon / `setCompoundDrawables` 触发重排；③ **高频文本刷新去重**：`refreshNow()` 与每 500ms 的 `updateProgress()` 改用 `setTextIfChanged`，仅内容变化时调用 `setText`，进度条也仅在进度变化时 `setProgress`，避免无意义重绘。降级页/播放态/聚焦体验与 v0.3.12 完全一致。
+
+2. **v0.3.12 修复遥控无法聚焦弹窗（下载曲库等确认弹窗）**：弹窗遮罩 `dim` 原先 `setFocusable(true)` 且为默认 `FOCUS_BEFORE_DESCENDANTS`，会抢在弹窗按钮之前拿焦点，同时未锁住底层页面焦点，导致方向键焦点被全屏遮罩吞掉或逃逸到被遮住的首页/设置页按钮上，表现为「遥控无法聚焦弹出窗口」。本版只改焦点链、不碰播放内核：① 遮罩改为不可聚焦、可点击、`FOCUS_AFTER_DESCENDANTS`，不再抢子按钮焦点；② 弹窗打开时锁住 `mainBox`/`fsLayer`/`fsChromeLayer` 的 `FOCUS_BLOCK_DESCENDANTS`，关闭时恢复原值并把焦点还给触发前的控件；③ 遮罩层拦截方向键，令焦点在弹窗内可聚焦按钮间循环，永不逃逸；④ 打开后延迟补一次首按钮聚焦，确保布局完成后焦点就位。下载曲库、退出确认、歌曲操作、调音、扫码等所有弹窗一并受益。
 
 2. **v0.3.11 回到干净的 v0.3.5 Media3+FFmpeg 内核，根治无声且仅补本地文件播放**：真机日志证实，v0.3.1 原生 IJK+JLayer 侧车对 MP2（`audio/mpeg-L2`）`sidecar ready` 成功 0 次、全部超时后无声；而 Media3+FFmpeg 扩展 `prepared` 成功 12 首（含 6 首 MP2、FLAC/AAC/MP3 全正常），是唯一验证过能把 MP2 解出声的架构。首页进不去则是 v0.3.6–v0.3.9 叠加的失败覆盖层、诊断扫盘、`localDirs` 遍历 `/storage` `/mnt` 所致，干净 v0.3.5 不含这些代码。本版回归 `f455416`（v0.3.5 干净内核），**不叠加任何覆盖层/扫盘/容错**，仅补一个确凿 bug：播放器数据源由单一 `DefaultHttpDataSource` 改为 `DefaultDataSource.Factory(c, http)`，使 `file://` 本地曲目走 FileDataSource、网络流仍走 HttpDataSource，修复本地文件型曲库 `Malformed URL host=local` 打不开的问题。保留 FFmpeg 全解码（MP2/AC3/DTS/FLAC）、原/伴唱切换、升降调、均衡器与 Gradle 云编译链路；版本号递增确保可覆盖安装。
 

@@ -79,6 +79,10 @@ jobs:
           cp "app/build/outputs/apk/release/duojuktv-v${VER_NAME}-armv7a.apk" .
           ls -la duojuktv-v*.apk
 
+      - name: 冒烟检查（真实歌曲解析 + CDN 取流）
+        run: |
+          python3 scripts/smoke_url.py
+
       - name: 校验双 ABI APK 签名、ABI 纯净性与版本递增
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

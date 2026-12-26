@@ -91,6 +91,9 @@ final class KtvPage implements ModulePage {
     private TextView breadcrumbHome, breadcrumbCurrent, btnBack, pageInfo, btnPrev, btnNext, tipText;
     private FrameLayout videoBox, videoDock;
     private TextureView texture;
+    private LinearLayout playerOverlay;
+    private TextView playerOverlayMsg, playerOverlayBtnRetry, playerOverlayBtnNext;
+    private Runnable autoNextTask;
     private LinearLayout topBar;
     private FrameLayout bottomBar;
     private LinearLayout bottomVolGroup;
@@ -126,6 +129,7 @@ final class KtvPage implements ModulePage {
     private int view = 0;
     private String query = "";
     private String lang = "全部";
+    private String rankInitial = "";
     private String searchLang = "全部";
     private String singerGroup = "全部歌手";
     private int page = 0;
@@ -1848,6 +1852,7 @@ final class KtvPage implements ModulePage {
             public void onSurfaceTextureUpdated(SurfaceTexture st) {}
         });
         videoBox.addView(texture, new FrameLayout.LayoutParams(-1, -1));
+        buildPlayerOverlay();
         videoBox.setOnClickListener(v -> {
             if (fullscreen) setFsChromeVisible(!fsChromeVisible);
             else setFullscreen(true);
@@ -1859,6 +1864,90 @@ final class KtvPage implements ModulePage {
         dlp.gravity = Gravity.TOP | Gravity.START;
         root.addView(videoDock, dlp);
         videoDock.addView(videoBox, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    /** 画面区加载 / 失败卡片：加载时显示转圈提示，失败时显示中文原因与「重试当前 / 下一首」。 */
+    private void buildPlayerOverlay() {
+        playerOverlay = new LinearLayout(ctx);
+        playerOverlay.setOrientation(LinearLayout.VERTICAL);
+        playerOverlay.setGravity(Gravity.CENTER);
+        playerOverlay.setPadding(dp(18), dp(14), dp(18), dp(14));
+        playerOverlay.setBackground(round(0xCC0D0521, 6));
+        playerOverlayMsg = tv("", 14, C_WHITE, false);
+        playerOverlayMsg.setGravity(Gravity.CENTER);
+        playerOverlayMsg.setLineSpacing(0, 1.25f);
+        playerOverlay.addView(playerOverlayMsg, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout actions = new LinearLayout(ctx);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
+        alp.setMargins(0, dp(14), 0, 0);
+        playerOverlay.addView(actions, alp);
+        playerOverlayBtnRetry = miniAct("REPLAY", "重试当前", "play:retry", 0xF2FFFFFF,
+            0x2A6A2EC2, 0x99B070FF, () -> retryCurrentSong());
+        playerOverlayBtnNext = miniAct("NEXT", "下一首", "play:next", 0xF2FFFFFF,
+            0x243B7CFF, 0x996A9EFF, () -> { hidePlayerOverlay(); failStreak = 0; playNext(); });
+        actions.addView(playerOverlayBtnRetry, new LinearLayout.LayoutParams(-2, dp(32)));
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(dp(10), -2);
+        actions.addView(new View(ctx), gap);
+        actions.addView(playerOverlayBtnNext, new LinearLayout.LayoutParams(-2, dp(32)));
+        playerOverlay.setVisibility(View.GONE);
+        videoBox.addView(playerOverlay, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+    }
+
+    private void showPlayerLoading(String name) {
+        if (playerOverlay == null) return;
+        playerOverlayMsg.setText("正在加载：" + (name == null ? "" : name));
+        playerOverlayBtnRetry.setVisibility(View.GONE);
+        playerOverlayBtnNext.setVisibility(View.GONE);
+        playerOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void showPlayerFailure(String reason) {
+        if (playerOverlay == null) return;
+        playerOverlayMsg.setText("播放失败\n" + reason + "\n可重试当前歌曲或切换下一首");
+        playerOverlayBtnRetry.setVisibility(View.VISIBLE);
+        playerOverlayBtnNext.setVisibility(View.VISIBLE);
+        playerOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void hidePlayerOverlay() {
+        if (playerOverlay != null) playerOverlay.setVisibility(View.GONE);
+    }
+
+    /** 将 Media3 错误码翻译为用户可读的中文原因。 */
+    private static String friendlyError(int what, int extra) {
+        String detail = extra == 1 ? "（已降级为系统解码仍失败）" : "";
+        switch (what) {
+            case 1004: return "播放器内部状态异常" + detail;
+            case 2001: return "网络连接失败，请检查网络";
+            case 2002: return "网络连接超时，请稍后重试";
+            case 2004: return "播放地址失效，已尝试刷新";
+            case 2008: return "读取流数据异常";
+            case 4001: return "解码器初始化失败" + detail;
+            case 4002: return "解码器查询失败" + detail;
+            case 4003: return "解码失败" + detail;
+            case 4004: return "格式超出设备解码能力" + detail;
+            case 4005: return "媒体格式不受支持" + detail;
+            case 5001: return "音频输出初始化失败";
+            case 5002: return "音频写入失败";
+            default: return "错误码 " + what + detail;
+        }
+    }
+
+    /** 重试当前歌曲：清掉旧 URL 缓存重新解析，避免 auth_key 过期导致反复失败。 */
+    private void retryCurrentSong() {
+        final Core.Song s = Core.current;
+        if (s == null) { toast("没有可重试的歌曲"); return; }
+        hidePlayerOverlay();
+        failStreak = 0;
+        lastFailure = "";
+        KtvLog.d("retryCurrentSong: " + s.name + " url=" + currentUrl);
+        new Thread(() -> {
+            try { Core.invalidatePlayUrl(s); } catch (Throwable ignored) {}
+        }).start();
+        toast("重试：" + s.name);
+        playSong(s);
     }
 
     private void layoutPlayerHosts() {
@@ -2341,21 +2430,45 @@ final class KtvPage implements ModulePage {
     }
 
     private void renderRankPage() {
-        setCrumb(lang == null || lang.isEmpty() || "全部".equals(lang) ? "排行榜" : "排行榜 / " + lang);
+        setCrumb(lang == null || lang.isEmpty() || "全部".equals(lang) ? "排行榜" : "排行榜 / " + lang
+            + (rankInitial.isEmpty() ? "" : " / " + rankInitial));
         String[] langs = {"全部", "国语", "粤语", "闽南语", "英语", "日语", "韩语", "其他"};
         boolean[] act = new boolean[langs.length];
         Runnable[] runs = new Runnable[langs.length];
         for (int i = 0; i < langs.length; i++) {
             final String l = langs[i];
             act[i] = l.equals(lang);
-            runs[i] = () -> { lang = l; page = 0; renderContent(); };
+            runs[i] = () -> { lang = l; rankInitial = ""; page = 0; renderContent(); };
         }
         setChips(langs, act, runs);
-        List<Core.Song> songs = Core.byLang(lang, 40, page * 40);
-        if (songs.isEmpty()) addEmpty("该语种暂无歌曲", null, null);
+        // 首字母快捷条：曲库含拼音首字母列时按 A-Z 快速定位，避免翻数百页
+        if (Core.hasAcronym()) {
+            LinearLayout letterRow = new LinearLayout(ctx);
+            letterRow.setOrientation(LinearLayout.HORIZONTAL);
+            letterRow.setGravity(Gravity.CENTER_VERTICAL);
+            String[] letters = ("全部 A B C D E F G H I J K L M N O P Q R S T U V W X Y Z").split(" ");
+            for (String lt : letters) {
+                final String initial = "全部".equals(lt) ? "" : lt;
+                TextView b = chip(lt, initial.equals(rankInitial), () -> {
+                    rankInitial = initial; page = 0; renderContent();
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(24));
+                lp.setMargins(dp(2), 0, dp(4), dp(4));
+                letterRow.addView(b, lp);
+            }
+            HorizontalScrollView hsv = new HorizontalScrollView(ctx);
+            hsv.setHorizontalScrollBarEnabled(false);
+            hsv.addView(letterRow, new HorizontalScrollView.LayoutParams(-2, -2));
+            listBox.addView(hsv, new LinearLayout.LayoutParams(-1, -2));
+        }
+        long total = rankInitial.isEmpty() ? Core.countLang(lang) : Core.countInitial(lang, rankInitial);
+        List<Core.Song> songs = rankInitial.isEmpty()
+            ? Core.byLang(lang, 40, page * 40)
+            : Core.byInitial(lang, rankInitial, 40, page * 40);
+        if (songs.isEmpty()) addEmpty(rankInitial.isEmpty() ? "该语种暂无歌曲" : "首字母 " + rankInitial + " 下暂无歌曲", null, null);
         int base = page * 40;
         for (int i = 0; i < songs.size(); i++) listBox.addView(songRankRow(songs.get(i), base + i + 1));
-        updatePager(Core.countLang(lang));
+        updatePager(total);
     }
 
     private void renderCategoriesPage() {
@@ -3034,6 +3147,17 @@ final class KtvPage implements ModulePage {
             renderContent();
         });
 
+        addSectionTitle(list, "诊断与日志");
+        String backend = player == null ? "Media3 ExoPlayer + FFmpeg 全解码扩展（待启动）" : "Media3 ExoPlayer + FFmpeg 全解码扩展（当前 " + player.backendName() + "）";
+        list.addView(tv("播放内核：" + backend, 12, C_DIM, false), wrapLp(2));
+        list.addView(tv("最近错误：" + (lastFailure.isEmpty() ? "无" : lastFailure), 12, C_DIM, false), wrapLp(2));
+        list.addView(tv("播放日志保存在 /sdcard/Download/DSH-Go/ktv-audio.log，出现播放失败时可导出反馈。", 12, C_DIM, false), wrapLp(4));
+        addRow(list, 4, chip("查看诊断日志", false, this::showDiagnosticsOverlay),
+            chip("导出诊断日志", false, () -> {
+                String path = KtvLog.export();
+                toast(path.isEmpty() ? "导出失败，请检查存储权限" : "已导出：" + path);
+            }), chip("清空诊断日志", false, () -> toast(KtvLog.clear())));
+
         String url = "http://" + Core.lanIp() + ":" + Core.PORT + "/";
         TextView qrt = tv("扫码点歌控制台：" + url + "（手机与本机同一局域网）", 12, C_GOLD, false);
         list.addView(qrt, wrapLp(10));
@@ -3267,6 +3391,31 @@ final class KtvPage implements ModulePage {
     private String sizeText(File f) {
         long n = f.length();
         return n >= 1048576 ? (n / 1048576) + "MB" : Math.max(1, n / 1024) + "KB";
+    }
+
+    private void showDiagnosticsOverlay() {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        box.setBackground(round(0xFF160C2E, 10));
+        box.addView(tv("播放诊断日志", 17, C_WHITE, true), wrapLp(2));
+        box.addView(tv("内核：" + (player == null ? "待启动" : player.backendName())
+            + "｜最近错误：" + (lastFailure.isEmpty() ? "无" : lastFailure), 12, 0xFFB8A8FF, false), wrapLp(6));
+        ScrollView scroll = new ScrollView(ctx);
+        scroll.setBackgroundColor(0xCC0A0618);
+        TextView log = tv(KtvLog.tail(120), 11, 0xFFE8E0FF, false);
+        log.setTypeface(Typeface.MONOSPACE);
+        log.setTextIsSelectable(true);
+        scroll.addView(log, new ScrollView.LayoutParams(-1, -2));
+        box.addView(scroll, new LinearLayout.LayoutParams(-1, dp(320)));
+        addRow(box, 10, chip("导出日志", false, () -> {
+            String path = KtvLog.export();
+            toast(path.isEmpty() ? "导出失败" : "已导出：" + path);
+        }), chip("清空日志", false, () -> {
+            toast(KtvLog.clear());
+            showDiagnosticsOverlay();
+        }), chip("关闭", false, this::closeOverlay));
+        showOverlay(box, 0.72f, 0.72f);
     }
 
     private void showOverlay(View content, float widthFrac, float heightFrac) {
@@ -3797,9 +3946,10 @@ final class KtvPage implements ModulePage {
                 if (mp != player || prepareToken != playToken) return;
                 prepared = false;
                 Core.playing = false;
-                KtvLog.d("page onError what=" + what + " extra=" + extra
+                String reason = friendlyError(what, extra);
+                KtvLog.d("page onError what=" + what + " extra=" + extra + " reason=" + reason
                     + " song=" + (Core.current == null ? "" : Core.current.name));
-                handlePlayerError("播放失败（" + what + "/" + extra + "）");
+                handlePlayerError(reason, what, extra);
             }
         });
     }
@@ -3828,6 +3978,7 @@ final class KtvPage implements ModulePage {
         startingPlayback = false;
         failStreak = 0;
         lastFailure = "";
+        hidePlayerOverlay();
         applyVolume();
         if (pendingSeekMs >= 0) {
             int seek = pendingSeekMs;
@@ -3865,13 +4016,44 @@ final class KtvPage implements ModulePage {
         refreshNow();
     }
 
+    /** 保留当前歌并显示失败卡片；公播无人值守时延迟自动切下一首，用户可随时点「重试当前」。 */
     private void handlePlayerError(String reason) {
+        handlePlayerError(reason, -1, 0);
+    }
+
+    private void handlePlayerError(String reason, int what, int extra) {
         int token = playToken;
         try { if (player != null) player.reset(); } catch (Exception ignored) {}
         prepared = false;
         startingPlayback = false;
         startWhenPrepared = false;
-        failAndNext(reason, token);
+        lastFailure = reason;
+        failStreak++;
+        showPlayerFailure(reason);
+        Core.playing = false;
+        refreshNow();
+        boolean pub = Core.publicBroadcast;
+        boolean hasNext = pub;
+        synchronized (Core.class) { hasNext = hasNext || !Core.queue.isEmpty(); }
+        if (failStreak >= 3) {
+            startingPlayback = false;
+            prepareToken = -1;
+            abandonAudioFocus();
+            setStatus("连续 " + failStreak + " 首失败，已停下" + (pub ? "公播" : "并保留队列") + "：" + reason);
+            toast("连续失败已停下：" + reason);
+            return;
+        }
+        setStatus(reason + (hasNext ? "，可重试当前或切下一首" : "，可重试当前"));
+        toast(reason);
+        if (hasNext) {
+            // 公播/有队列时延迟自动推进，避免无人值守卡死；用户点重试或切歌会作废该定时器
+            ui.postDelayed(() -> {
+                if (token == playToken && !destroyed && playerOverlay != null
+                        && playerOverlay.getVisibility() == View.VISIBLE) {
+                    playNext();
+                }
+            }, 5000L);
+        }
     }
 
     private void applyVolume() {
@@ -3897,6 +4079,7 @@ final class KtvPage implements ModulePage {
         startingPlayback = false;
         prepareToken = -1;
         prepared = false;
+        hidePlayerOverlay();
         abandonAudioFocus();
         releaseVideoSurface();
         if (equalizer != null) {
@@ -3928,6 +4111,7 @@ final class KtvPage implements ModulePage {
             Core.persistPlaybackState();
             prepared = false;
             startWhenPrepared = false;
+            hidePlayerOverlay();
             if (player != null) { try { player.reset(); } catch (Exception ignored) {} }
             if (fsSeekBar != null) fsSeekBar.setProgress(0);
             setStatus(lastFailure.isEmpty() ? "队列空，未点歌" : "未播放：" + lastFailure);
@@ -3953,29 +4137,6 @@ final class KtvPage implements ModulePage {
         failStreak = 0;
         playNext();
         return true;
-    }
-
-    private void failAndNext(String reason, int token) {
-        lastFailure = reason;
-        failStreak++;
-        boolean hasNext = Core.publicBroadcast;
-        synchronized (Core.class) { hasNext = hasNext || !Core.queue.isEmpty(); }
-        if (failStreak >= 3) {
-            boolean pub = Core.publicBroadcast;
-            startingPlayback = false;
-            prepareToken = -1;
-            abandonAudioFocus();
-            Core.current = null; Core.playing = false; Core.publicBroadcast = false;
-            Core.persistPlaybackState();
-            setStatus("连续 " + failStreak + " 首失败，已停下" + (pub ? "公播" : "并保留队列") + "：" + reason);
-            toast("连续失败已停下：" + reason);
-            refreshNow();
-            return;
-        }
-        setStatus(reason + (hasNext ? "，自动切下一首" : ""));
-        toast(reason);
-        ui.postDelayed(() -> { if (token == playToken) { if (!pageActive) resumeOnVisible = true; else playNext(); } }, 1500);
-        refreshNow();
     }
 
     private void applyNewSongPolicies() {
@@ -4070,6 +4231,7 @@ final class KtvPage implements ModulePage {
         if (!Core.publicBroadcast) Core.addHistory(s);
         applyNewSongPolicies();
         setStatus((Core.publicBroadcast ? "公播解析中：" : "解析中：") + s.name);
+        showPlayerLoading(s.name);
         refreshNow();
         new Thread(() -> {
             try {
@@ -4106,6 +4268,7 @@ final class KtvPage implements ModulePage {
                         prepareToken = token;
                         player.prepareAsync();
                         setStatus("加载中：" + s.name);
+                        Core.warmUpcomingQueue();
                     } catch (Throwable e) {
                         startingPlayback = false;
                         handlePlayerError("播放器启动失败：" + e.getMessage());
@@ -4115,7 +4278,7 @@ final class KtvPage implements ModulePage {
                 ui.post(() -> {
                     if (token != playToken) return;
                     startingPlayback = false;
-                    failAndNext("解析失败：" + e.getMessage(), token);
+                    handlePlayerError("解析失败：" + e.getMessage());
                 });
             }
         }).start();

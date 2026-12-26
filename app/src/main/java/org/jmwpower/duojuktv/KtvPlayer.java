@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.trackselection.MappingTrackSelector;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -67,6 +68,8 @@ final class KtvPlayer {
     private boolean playWhenReady;
     private String currentSource = "";
     private int ioRetry;
+    private int runtimeRetry;
+    private boolean ffmpegDisabled;
     private UrlRefresher urlRefresher;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -89,8 +92,10 @@ final class KtvPlayer {
         trackSelector = new DefaultTrackSelector(c);
         DefaultRenderersFactory rf = new DefaultRenderersFactory(c)
             // ON：MediaCodec 优先，系统解不了的音轨自动回退 FFmpeg 扩展（含 MP2/AC3/DTS）
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-            .forceEnableMediaCodecAsynchronousQueueing();
+            // 降级时切 OFF，仅用系统 MediaCodec（规避个别扩展解码器初始化抛 IllegalStateException）
+            .setExtensionRendererMode(ffmpegDisabled
+                ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
         // OkHttp 网络栈：多路 DNS / 连接池 / 连接失败自动换路重试，比 Android HttpURLConnection 更稳
         okhttp3.OkHttpClient okClient = new okhttp3.OkHttpClient.Builder()
             .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
@@ -126,9 +131,11 @@ final class KtvPlayer {
             @Override public void onPlayerError(PlaybackException error) {
                 int code = error.errorCode;
                 Throwable cause = error.getCause();
-                String causeDesc = cause == null ? "" : cause.getClass().getSimpleName() + ":" + cause.getMessage();
+                String causeDesc = causeChain(cause);
                 KtvLog.d("player error code=" + code + " msg=" + error.getMessage()
-                    + " cause=" + causeDesc + " host=" + hostOf(currentSource) + " retry=" + ioRetry);
+                    + " cause=" + causeDesc + " host=" + hostOf(currentSource)
+                    + " ioRetry=" + ioRetry + " runtimeRetry=" + runtimeRetry
+                    + " ffmpegDisabled=" + ffmpegDisabled);
                 boolean ioErr = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
                     || code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
                     || code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
@@ -152,7 +159,19 @@ final class KtvPlayer {
                     }
                     return;
                 }
-                if (listener != null) listener.onError(code, 0);
+                // 1004 FAILED_RUNTIME_CHECK 及解码器类错误：先重建实例，再降级关闭 FFmpeg 扩展
+                boolean decoderErr = code == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+                    || (code >= PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+                        && code <= PlaybackException.ERROR_CODE_DECODING_FAILED);
+                if (decoderErr && runtimeRetry < 2) {
+                    runtimeRetry++;
+                    if (runtimeRetry == 2) ffmpegDisabled = true;
+                    KtvLog.d("recover decoder/runtime error: rebuild #" + runtimeRetry
+                        + " ffmpegDisabled=" + ffmpegDisabled);
+                    ui.post(KtvPlayer.this::rebuildAndRetry);
+                    return;
+                }
+                if (listener != null) listener.onError(code, ffmpegDisabled ? 1 : 0);
             }
             @Override public void onVideoSizeChanged(VideoSize size) {
                 videoW = size.width;
@@ -172,7 +191,7 @@ final class KtvPlayer {
 
     boolean isIjk() { return false; }
     boolean isExo() { return true; }
-    String backendName() { return "exo-ffmpeg"; }
+    String backendName() { return ffmpegDisabled ? "exo-system" : "exo-ffmpeg"; }
     void setListener(Listener l) { listener = l; }
 
     boolean hasSidecar() { return false; }
@@ -216,9 +235,43 @@ final class KtvPlayer {
         pendingSource = source == null ? "" : source;
         currentSource = pendingSource;
         ioRetry = 0;
+        runtimeRetry = 0;
+        ffmpegDisabled = false;
         ExoPlayer e = exo();
         if (e == null) return;
         e.setMediaItem(new MediaItem.Builder().setUri(pendingSource).build());
+    }
+
+    /** 1004/解码器异常分级恢复：销毁旧实例重建，第二次降级关闭 FFmpeg 扩展仅用系统 MediaCodec。 */
+    private synchronized void rebuildAndRetry() {
+        ExoPlayer old = exo;
+        exo = null;
+        trackSelector = null;
+        if (old != null) { try { old.release(); } catch (Throwable ignored) {} }
+        preparedFired = false;
+        videoW = 0;
+        videoH = 0;
+        pendingSource = currentSource;
+        pendingPrepare = true;
+        ExoPlayer e = exo();
+        if (e == null) {
+            if (listener != null) listener.onError(PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK, ffmpegDisabled ? 1 : 0);
+            return;
+        }
+        try { e.setPlayWhenReady(playWhenReady); } catch (Throwable ignored) {}
+        KtvLog.d("rebuild exo ok backend=" + backendName() + " host=" + hostOf(currentSource));
+    }
+
+    private static String causeChain(Throwable t) {
+        if (t == null) return "";
+        StringBuilder sb = new StringBuilder();
+        int depth = 0;
+        for (Throwable cur = t; cur != null && depth < 5; cur = cur.getCause(), depth++) {
+            if (depth > 0) sb.append(" <- ");
+            sb.append(cur.getClass().getSimpleName());
+            if (cur.getMessage() != null) sb.append(":").append(cur.getMessage());
+        }
+        return sb.toString();
     }
 
     void setUrlRefresher(UrlRefresher r) { urlRefresher = r; }
@@ -370,30 +423,53 @@ final class KtvPlayer {
 
     /** 选择原唱 / 伴唱音轨。original=true 取第一条音轨，false 取第二条（若存在）。 */
     boolean selectAudioTrack(boolean original) {
-        ExoPlayer e = exo;
-        if (e == null || trackSelector == null) return false;
-        int target = original ? 0 : 1;
-        Tracks tracks = e.getCurrentTracks();
-        List<Tracks.Group> audioGroups = new ArrayList<>();
-        int total = 0;
-        for (Tracks.Group g : tracks.getGroups()) {
-            if (g.getType() == C.TRACK_TYPE_AUDIO) {
-                audioGroups.add(g);
-                total += g.length;
-            }
-        }
-        if (total == 0) return false;
-        if (target >= total) target = 0;
-        int seen = 0;
-        for (Tracks.Group g : audioGroups) {
-            for (int i = 0; i < g.length; i++) {
-                if (seen == target) {
-                    TrackGroup tg = g.getMediaTrackGroup();
-                    trackSelector.setParameters(trackSelector.buildUponParameters()
-                        .setOverrideForType(new TrackSelectionOverride(tg, i)));
-                    return true;
+        try {
+            ExoPlayer e = exo;
+            if (e == null || trackSelector == null) return false;
+            int target = original ? 0 : 1;
+            Tracks tracks = e.getCurrentTracks();
+            List<Tracks.Group> audioGroups = new ArrayList<>();
+            int total = 0;
+            for (Tracks.Group g : tracks.getGroups()) {
+                if (g.getType() == C.TRACK_TYPE_AUDIO) {
+                    audioGroups.add(g);
+                    total += g.length;
                 }
-                seen++;
+            }
+            if (total == 0) return false;
+            if (target >= total) target = 0;
+            int seen = 0;
+            for (Tracks.Group g : audioGroups) {
+                for (int i = 0; i < g.length; i++) {
+                    if (seen == target) {
+                        TrackGroup tg = g.getMediaTrackGroup();
+                        // 轨道归属校验：TrackGroup 必须属于当前 selector 的 mapped track info，
+                        // 否则 setOverrideForType 会抛 IllegalArgumentException（触发 1004）。
+                        if (!isTrackGroupSupported(g, i)) return false;
+                        trackSelector.setParameters(trackSelector.buildUponParameters()
+                            .setOverrideForType(new TrackSelectionOverride(tg, i)));
+                        return true;
+                    }
+                    seen++;
+                }
+            }
+        } catch (Throwable t) {
+            KtvLog.d("selectAudioTrack failed: " + t);
+        }
+        return false;
+    }
+
+    private boolean isTrackGroupSupported(Tracks.Group g, int trackIndex) {
+        MappingTrackSelector.MappedTrackInfo mti = trackSelector.getCurrentMappedTrackInfo();
+        if (mti == null) return false;
+        TrackGroup target = g.getMediaTrackGroup();
+        for (int r = 0; r < mti.getRendererCount(); r++) {
+            if (mti.getRendererType(r) != C.TRACK_TYPE_AUDIO) continue;
+            androidx.media3.exoplayer.source.TrackGroupArray groups = mti.getTrackGroups(r);
+            int gi = groups.indexOf(target);
+            if (gi >= 0) {
+                int support = mti.getTrackSupport(r, gi, trackIndex);
+                return support >= MappingTrackSelector.MappedTrackInfo.RENDERER_SUPPORT_EXCEEDS_CAPABILITIES_TRACKS;
             }
         }
         return false;

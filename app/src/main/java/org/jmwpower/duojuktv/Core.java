@@ -550,6 +550,35 @@ final class Core {
         String where = langWhere(lang, args);
         return query(where, args.toArray(new String[0]), hotOrder(), limit, offset);
     }
+
+    /** 首字母 + 语种筛选（排行榜快速定位，避免翻数百页）。 */
+    private static String initialWhere(String lang, String initial, List<String> args) {
+        List<String> parts = new ArrayList<>();
+        String acro = col("acronym", "pinyin", "initial", "py");
+        if (acro != null && initial != null && !initial.trim().isEmpty()) {
+            parts.add("UPPER(" + acro + ") LIKE ? ESCAPE '\\'");
+            args.add(initial.trim().toUpperCase(Locale.ROOT).replace("\\", "\\\\").replace("%", "\\%") + "%");
+        }
+        String lw = langWhere(lang == null ? "" : lang, args);
+        if (!lw.isEmpty()) parts.add("(" + lw + ")");
+        return String.join(" AND ", parts);
+    }
+
+    static List<Song> byInitial(String lang, String initial, int limit, int offset) {
+        List<String> args = new ArrayList<>();
+        String where = initialWhere(lang, initial, args);
+        if (where.isEmpty()) return hot(limit, offset);
+        return query(where, args.toArray(new String[0]), hotOrder(), limit, offset);
+    }
+
+    static long countInitial(String lang, String initial) {
+        List<String> args = new ArrayList<>();
+        String where = initialWhere(lang, initial, args);
+        if (where.isEmpty()) return songCount();
+        return countWhere(where, args.toArray(new String[0]));
+    }
+
+    static boolean hasAcronym() { return col("acronym", "pinyin", "initial", "py") != null; }
     private static boolean hasTable(String name) {
         try {
             Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE", new String[]{name});
@@ -1452,6 +1481,52 @@ final class Core {
         Matcher m = JSON_DATA.matcher(src);
         return m.find() ? junescape(m.group(1)) : "";
     }
+    private static final java.util.concurrent.ExecutorService URL_WARM_POOL =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "ktv-url-warm");
+            t.setDaemon(true);
+            return t;
+        });
+    private static final java.util.Set<String> URL_WARM_SCHEDULED = new java.util.HashSet<>();
+
+    /** 预解析队列靠前歌曲的播放地址到 URL_CACHE，降低轮到时 auth_key 过期或解析慢导致的失败。 */
+    static void warmPlayUrls(final List<Song> songs) {
+        if (songs == null || songs.isEmpty()) return;
+        try {
+            URL_WARM_POOL.execute(() -> {
+                for (Song s : songs) {
+                    if (s == null) continue;
+                    long num = builtinNumber(s);
+                    if (num < 0) continue;
+                    synchronized (URL_CACHE) { if (URL_CACHE.containsKey(num)) continue; }
+                    synchronized (URL_WARM_SCHEDULED) { if (!URL_WARM_SCHEDULED.add(String.valueOf(num))) continue; }
+                    try { builtinPlayUrl(num); } catch (Throwable ignored) {
+                    } finally {
+                        synchronized (URL_WARM_SCHEDULED) { URL_WARM_SCHEDULED.remove(String.valueOf(num)); }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /** 预热当前已点队列的前几首播放地址（在起播后后台调用，不阻塞 UI）。 */
+    static void warmUpcomingQueue() {
+        List<Song> snap;
+        synchronized (Core.class) { snap = new ArrayList<>(queue); }
+        warmPlayUrls(snap.subList(0, Math.min(4, snap.size())));
+    }
+
+    /** 手动重试当前歌曲时清空 URL 缓存，强制重新解析。 */
+    static void invalidatePlayUrl(Song s) {
+        if (s == null) return;
+        long num = builtinNumber(s);
+        if (num < 0) return;
+        synchronized (URL_CACHE) {
+            URL_CACHE.remove(num);
+            URL_CACHE_EXP.remove(num);
+        }
+    }
+
     /** auth_key 过期（HTTP 403）时强制重新解析播放地址。 */
     static String refreshPlayUrl(Song s) throws Exception {
         if (s == null) return "";

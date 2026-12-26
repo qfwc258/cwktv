@@ -2986,7 +2986,9 @@ final class KtvPage implements ModulePage {
     private void point(final Core.Song s, boolean top) {
         if (!top && Core.inQueue(s)) { toast("已在已点列表中：" + s.name); return; }
         if (!Core.canPlay(s)) {
-            String msg = "点不了「" + s.name + "」：曲库只有歌目且编号不是数字，内置解析无法匹配；可放 MV 文件或改用带直链的曲库";
+            String num = (s.number == null || s.number.isEmpty()) ? "(空)" : s.number;
+            String msg = "点不了「" + s.name + "」：编号=" + num + " 非数字，内置解析无法匹配；请到设置页导出诊断日志，或换回数字编号的多聚曲库";
+            KtvLog.d("canPlay false: name=" + s.name + " number=" + num + " url=" + s.url);
             lastFailure = msg;
             setStatus(msg);
             toast(msg);
@@ -3401,6 +3403,7 @@ final class KtvPage implements ModulePage {
         box.addView(tv("播放诊断日志", 17, C_WHITE, true), wrapLp(2));
         box.addView(tv("内核：" + (player == null ? "待启动" : player.backendName())
             + "｜最近错误：" + (lastFailure.isEmpty() ? "无" : lastFailure), 12, 0xFFB8A8FF, false), wrapLp(6));
+        box.addView(tv(Core.catalogDiagLine(), 11, 0xFF9FE0C8, false), wrapLp(6));
         ScrollView scroll = new ScrollView(ctx);
         scroll.setBackgroundColor(0xCC0A0618);
         TextView log = tv(KtvLog.tail(120), 11, 0xFFE8E0FF, false);

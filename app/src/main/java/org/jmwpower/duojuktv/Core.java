@@ -161,6 +161,7 @@ final class Core {
             if (db != null) try { db.close(); } catch (Exception ignored) {}
             db = d; dbPath = f.getAbsolutePath(); songTable = table; loadCols();
             resetCaches();
+            logCatalogDiag();
             prefs().edit().putString("dbPath", dbPath).putBoolean("dbReset", false).apply();
             return true;
         } catch (Exception e) { return false; }
@@ -263,6 +264,50 @@ final class Core {
     private static String col(String... names) {
         for (String n : names) if (cols.containsKey(n)) return "\"" + cols.get(n) + "\"";
         return null;
+    }
+
+    /** 打开曲库时记录真实表结构与编号样本到诊断日志，便于定位「编号不是数字」类问题。 */
+    private static void logCatalogDiag() {
+        try {
+            StringBuilder sb = new StringBuilder("曲库自检: 表=").append(songTable)
+                .append(" 列=[").append(String.join(",", cols.keySet())).append("]");
+            String cNum = col("number", "id", "song_id", "code");
+            String cName = col("name", "title", "song_name");
+            sb.append(" 编号列=").append(cNum == null ? "无" : cNum.replace("\"", ""))
+              .append(" 歌名列=").append(cName == null ? "无" : cName.replace("\"", ""));
+            String sel = (cNum == null ? "rowid" : cNum) + " AS n," + (cName == null ? "''" : cName) + " AS t";
+            Cursor c = db.rawQuery("SELECT " + sel + " FROM \"" + songTable.replace("\"", "") + "\" LIMIT 5", null);
+            sb.append(" 样本=[");
+            while (c.moveToNext()) {
+                String n = str(c, 0), t = str(c, 1);
+                sb.append("{编号=").append(n).append(",歌名=").append(t)
+                  .append(",可解析=").append(builtinNumberOf(n) >= 0).append("}");
+            }
+            c.close();
+            sb.append("]");
+            KtvLog.d(sb.toString());
+        } catch (Throwable t) {
+            KtvLog.d("曲库自检异常: " + t);
+        }
+    }
+
+    /** 供诊断面板显示当前曲库编号识别情况的一行摘要。 */
+    static String catalogDiagLine() {
+        try {
+            String cNum = col("number", "id", "song_id", "code");
+            String sample = "";
+            Cursor c = db == null ? null : db.rawQuery(
+                "SELECT " + (cNum == null ? "rowid" : cNum) + " FROM \"" + songTable.replace("\"", "") + "\" LIMIT 3", null);
+            if (c != null) {
+                StringBuilder sb = new StringBuilder();
+                while (c.moveToNext()) { if (sb.length() > 0) sb.append("/"); sb.append(str(c, 0)); }
+                c.close();
+                sample = sb.toString();
+            }
+            String first = sample.split("/").length > 0 ? sample.split("/")[0] : "";
+            return "曲库=" + songTable + "｜编号列=" + (cNum == null ? "无" : cNum.replace("\"", ""))
+                + "｜样本=" + sample + "｜可解析=" + (builtinNumberOf(first) >= 0);
+        } catch (Throwable t) { return "曲库自检异常：" + t.getMessage(); }
     }
     static synchronized String rescanDb() {
         if (db != null) { try { db.close(); } catch (Exception ignored) {} db = null; }
@@ -1349,10 +1394,28 @@ final class Core {
         return "";
     }
     static long builtinNumber(Song s) {
+        return builtinNumberOf(s == null ? "" : s.number);
+    }
+    /** 兼容纯数字编号，以及带固定前后缀的单段数字编号（如 HD_10012544、10012544-HD）。 */
+    static long builtinNumberOf(String number) {
+        if (number == null) return -1;
+        String raw = number.trim();
+        if (raw.isEmpty()) return -1;
         try {
-            long n = Long.parseLong(s == null || s.number == null ? "" : s.number.trim());
+            long n = Long.parseLong(raw);
             return n >= 0 ? n : -1;
-        } catch (Exception e) { return -1; }
+        } catch (Exception ignored) {}
+        // REAL 列导出的 "10012544.0" 形态
+        Matcher dec = Pattern.compile("^([0-9]+)\\.0+$").matcher(raw);
+        if (dec.matches()) {
+            try { long n = Long.parseLong(dec.group(1)); return n >= 0 ? n : -1; }
+            catch (Exception ignored) {}
+        }
+        Matcher m = Pattern.compile("^[^0-9]*([0-9]{5,12})[^0-9]*$").matcher(raw);
+        if (m.find()) {
+            try { return Long.parseLong(m.group(1)); } catch (Exception ignored) {}
+        }
+        return -1;
     }
     static boolean hasResolver() { return true; }
     static boolean canPlay(Song s) { return builtinNumber(s) >= 0 || !directUrl(s).isEmpty(); }

@@ -3271,9 +3271,27 @@ final class KtvPage implements ModulePage {
 
     private void showOverlay(View content, float widthFrac, float heightFrac) {
         closeOverlay();
-        FrameLayout dim = new FrameLayout(ctx);
+        View focusBefore = root == null ? null : root.findFocus();
+        final int mainF = mainBox == null ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : mainBox.getDescendantFocusability();
+        final int fsF = fsLayer == null ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : fsLayer.getDescendantFocusability();
+        final int chromeF = fsChromeLayer == null ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : fsChromeLayer.getDescendantFocusability();
+        // 遮罩自身不可聚焦，方向键在弹窗内按钮间循环，绝不逃逸到被遮住的底层页面
+        FrameLayout dim = new FrameLayout(ctx) {
+            @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    int k = event.getKeyCode();
+                    if (k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN
+                        || k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        if (cycleOverlayFocus(this, k)) return true;
+                    }
+                }
+                return super.dispatchKeyEvent(event);
+            }
+        };
         dim.setBackgroundColor(0xCC0D0A1A);
-        dim.setFocusable(true);
+        dim.setClickable(true);
+        dim.setFocusable(false);
+        dim.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         int rw = root.getWidth() > 0 ? root.getWidth() : ctx.getResources().getDisplayMetrics().widthPixels;
         int rh = root.getHeight() > 0 ? root.getHeight() : ctx.getResources().getDisplayMetrics().heightPixels;
@@ -3282,11 +3300,38 @@ final class KtvPage implements ModulePage {
         dim.addView(content, lp);
         dim.setOnClickListener(v -> closeOverlay());
         content.setOnClickListener(v -> {});
+        // 锁住底层各层焦点，遥控方向键只落在弹窗内
+        if (mainBox != null) mainBox.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        if (fsLayer != null) fsLayer.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        if (fsChromeLayer != null) fsChromeLayer.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         root.addView(dim, new FrameLayout.LayoutParams(-1, -1));
         dim.bringToFront();
-        overlay = new Overlay(dim);
+        overlay = new Overlay(dim, focusBefore, mainF, fsF, chromeF);
         View f = firstFocusable(content);
         if (f != null) f.requestFocus();
+        ui.post(() -> { if (overlay != null && overlay.view == dim) { View t = firstFocusable(content); if (t != null && !t.isFocused()) t.requestFocus(); } });
+    }
+
+    private boolean cycleOverlayFocus(ViewGroup container, int keyCode) {
+        List<View> items = new ArrayList<>();
+        collectFocusable(container, items);
+        if (items.isEmpty()) return false;
+        View cur = root == null ? null : root.findFocus();
+        int idx = items.indexOf(cur);
+        if (idx < 0) { items.get(0).requestFocus(); return true; }
+        boolean forward = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+        int next = (idx + (forward ? 1 : -1) + items.size()) % items.size();
+        items.get(next).requestFocus();
+        return true;
+    }
+
+    private void collectFocusable(View v, List<View> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v.isFocusable()) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectFocusable(g.getChildAt(i), out);
+        }
     }
 
     private void showOverlay(View content) {
@@ -3294,7 +3339,14 @@ final class KtvPage implements ModulePage {
     }
 
     private void closeOverlay() {
-        if (overlay != null && overlay.view.getParent() != null) ((ViewGroup) overlay.view.getParent()).removeView(overlay.view);
+        if (overlay != null) {
+            if (overlay.view.getParent() != null) ((ViewGroup) overlay.view.getParent()).removeView(overlay.view);
+            if (mainBox != null) mainBox.setDescendantFocusability(overlay.mainF);
+            if (fsLayer != null) fsLayer.setDescendantFocusability(overlay.fsF);
+            if (fsChromeLayer != null) fsChromeLayer.setDescendantFocusability(overlay.chromeF);
+            View back = overlay.focusBefore;
+            if (back != null && back.isShown() && back.isFocusable()) back.requestFocus();
+        }
         overlay = null;
         tuneMuteBtn = null;
         tuneVolLabel = null;
@@ -3302,7 +3354,12 @@ final class KtvPage implements ModulePage {
 
     private static final class Overlay {
         final View view;
-        Overlay(View v) { view = v; }
+        final View focusBefore;
+        final int mainF, fsF, chromeF;
+        Overlay(View v, View focusBefore, int mainF, int fsF, int chromeF) {
+            view = v; this.focusBefore = focusBefore;
+            this.mainF = mainF; this.fsF = fsF; this.chromeF = chromeF;
+        }
     }
 
     private LinearLayout panel() {

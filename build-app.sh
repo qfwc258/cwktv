@@ -41,21 +41,15 @@ aapt2 compile --dir "$APP/res" -o "$WORK/res.zip"
 echo "[2/7] 编译 Java 源码"
 find "$APP/java" -name '*.java' > "$WORK/sources.txt"
 mkdir -p "$WORK/classes"
-mkdir -p "$WORK/ijkjar"
-(cd "$WORK/ijkjar" && unzip -o -q "$DEPS/ijkplayer-java-0.0.16.aar" classes.jar)
-CP="$AJ:$DEPS/core-3.5.3.jar:$DEPS/gson-2.13.2.jar:$DEPS/jlayer-1.0.1.4.jar:$WORK/ijkjar/classes.jar"
+CP="$AJ:$DEPS/core-3.5.3.jar:$DEPS/gson-2.13.2.jar"
 javac -encoding UTF-8 -source 17 -target 17 -nowarn -cp "$CP" -d "$WORK/classes" @"$WORK/sources.txt"
 (cd "$WORK/classes" && jar cf "$WORK/classes.jar" .)
 
 echo "[3/7] d8 转 dex"
 d8 --release --min-api 26 --lib "$AJ" --output "$WORK" \
-  "$WORK/classes.jar" "$DEPS/core-3.5.3.jar" "$DEPS/gson-2.13.2.jar" \
-  "$DEPS/jlayer-1.0.1.4.jar" "$WORK/ijkjar/classes.jar"
+  "$WORK/classes.jar" "$DEPS/core-3.5.3.jar" "$DEPS/gson-2.13.2.jar"
 
-echo "[4/7] 解出原生 so"
-mkdir -p "$WORK/so"
-(cd "$WORK/so" && unzip -o -q "$DEPS/ex_so.aar" \
-  'jni/arm64-v8a/*' 'jni/armeabi-v7a/*')
+echo "[4/7] 系统播放器单轨，无需打包 IJK/侧车原生 so"
 
 assemble() {
   local abi="$1" tag="$2" abi_code="$3"
@@ -70,8 +64,6 @@ assemble() {
     --version-code "$vcode" --version-name "$VERSION_NAME_BASE" \
     -o "$dir/base.apk" "$WORK/res.zip"
   cp -r "$WORK/classes.dex" "$dir/classes.dex"
-  mkdir -p "$dir/lib/$abi"
-  cp "$WORK/so/jni/$abi/"*.so "$dir/lib/$abi/"
   python3 - "$dir" "$dir/unsigned.apk" <<'PY'
 import sys, os, zipfile
 pkg, out = sys.argv[1], sys.argv[2]
@@ -85,11 +77,6 @@ with zipfile.ZipFile(out, 'w') as z:
         with open(path, 'rb') as f:
             z.writestr(arc, f.read(), compress_type=comp)
     add(os.path.join(pkg, 'classes.dex'), 'classes.dex')
-    for root, _, files in os.walk(os.path.join(pkg, 'lib')):
-        for f in files:
-            full = os.path.join(root, f)
-            arc = os.path.relpath(full, pkg)
-            add(full, arc, zipfile.ZIP_STORED)
 PY
   zipalign -f -p 4 "$dir/unsigned.apk" "$dir/aligned.apk"
   apksigner sign --ks "$KS" --ks-key-alias duojuktv --ks-pass "pass:$KSPASS" --key-pass "pass:$KEYPASS" \

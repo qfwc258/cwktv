@@ -228,6 +228,13 @@ class LocalCatalogDb(private val initialPath: String = "") {
             }
         }
         cols.putAll(raw)
+        // 结构优先：多聚原生 song 表标准列名稳定（真机与样本库仅在 type/type_id 等个别列不同），
+        // 直接按 PRAGMA 真实列名绑定规范键，不依赖任何采样/打分环节，避免异版本 status 语义
+        // 或前 30 行空值把标准列挤掉，导致「表名/列都读到、歌名却判缺失」的假阴性。
+        for (std in arrayOf(
+            "number", "id", "name", "singer_names", "temperature", "url",
+            "language_id", "type", "type_id", "acronym", "local_heat", "status",
+        )) raw[std]?.let { cols[std] = it }
         val isText = { k: String ->
             val t = types[k].orEmpty()
             t.contains("CHAR") || t.contains("TEXT") || t.contains("CLOB") || t.isEmpty()
@@ -411,7 +418,15 @@ class LocalCatalogDb(private val initialPath: String = "") {
     fun diagSchema(): String = synchronized(this) {
         val db = database?.takeIf { it.isOpen } ?: return@synchronized "本地库未打开"
         buildString {
-            append("文件：").append(dbPath).append("  歌曲表：").append(songTable)
+            append("版本：v").append(BuildConfig.VERSION_NAME)
+            append("\n  文件：").append(dbPath).append("  歌曲表：").append(songTable)
+            append("\n  规范列映射：编号=").append(col("number", "id", "song_id", "code") ?: "rowid")
+                .append(" 歌名=").append(col("name", "title", "song_name") ?: "缺失")
+                .append(" 歌手=").append(col("singer_names", "singer", "singer_name", "artist") ?: "缺失")
+                .append(" 热度=").append(col("temperature", "hot", "play_count", "count", "local_heat") ?: "rowid")
+                .append(" 语种=").append(col("language_id", "language", "lang") ?: "缺失")
+                .append(" 曲风=").append(col("type_id", "type", "category") ?: "缺失")
+                .append(" 直链=").append(col("url") ?: "缺失")
             append("\n  song 全部列(原名:类型)：").append(runCatching {
                 db.rawQuery("PRAGMA table_info(\"${songTable.replace("\"", "")}\")", null).use { c ->
                     val list = ArrayList<String>()
@@ -448,6 +463,17 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 db.rawQuery("SELECT COUNT(*) FROM \"${songTable.replace("\"", "")}\" WHERE status=1", null)
                     .use { c -> if (c.moveToFirst()) c.getInt(0).toString() else "?" }
             }.getOrDefault("读失败"))
+            // 直接按真实列名采样前 3 行原始值，一步区分「列识别失败」与「源数据本身为空」。
+            val rawName = col("name", "title", "song_name", "song") ?: "name"
+            val rawSinger = col("singer_names", "singer", "singer_name", "artist") ?: "singer_names"
+            append("\n  原始行采样：").append(runCatching {
+                db.rawQuery("SELECT $rawName, $rawSinger FROM \"${songTable.replace("\"", "")}\" WHERE status=1 LIMIT 3", null)
+                    .use { c ->
+                        val samples = ArrayList<String>()
+                        while (c.moveToNext()) samples.add("歌名=" + str(c, 0) + " 歌手=" + str(c, 1))
+                        "命中=" + samples.size + (if (samples.isEmpty()) "" else " | " + samples.joinToString(" ; "))
+                    }
+            }.getOrElse { "采样异常：" + it.javaClass.simpleName + " " + it.message })
             append("\n  singer 表：").append(singerTable.ifEmpty { "未识别" })
                 .append(" 列：").append(singerCols.values.joinToString(", "))
             append("\n  字典表：song_language=").append(hasTable("song_language"))
@@ -1139,8 +1165,8 @@ class LocalCatalogDb(private val initialPath: String = "") {
                     .getOrDefault(mutableListOf())
             }
         }
-        // 通用单表库回退：无歌手地区/性别元数据，细分分组不参与。
-        if (!area.isNullOrEmpty() || !type.isNullOrEmpty()) return mutableListOf()
+        // 通用单表库回退：无歌手地区/性别元数据，细分分组不参与（不能因此返回空列表，
+        // 否则无 singer 表的真机库在带分组参数时歌星页会全空）。
         val cSinger = col("singer_names", "singer", "singer_name", "artist") ?: return mutableListOf()
         synchronized(this) {
             val db = database?.takeIf { it.isOpen } ?: return mutableListOf()

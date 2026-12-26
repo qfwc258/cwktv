@@ -137,7 +137,13 @@ jobs:
             echo "- cwktv-v${VER_NAME}-armv7a.apk（armeabi-v7a，32 位老设备）"
             echo
             echo "### 本版改动"
-            awk '/^## 本版改动/{p=1;next} /^## 目录结构/{p=0} p' README.md || true
+            # 只输出当前版本对应的那一条更新说明，不再附带 README 中的全部历史版本条目。
+            awk -v ver="$VER_NAME" '
+              BEGIN { gsub(/\./, "\\.", ver) }
+              /^## 本版改动/{insec=1;next}
+              /^## /{insec=0}
+              insec && $0 ~ ("^[0-9]+\\. \\*\\*v" ver "([^0-9]|$)") {print; exit}
+            ' README.md || true
           } > RELEASE_NOTES.txt
           head -20 RELEASE_NOTES.txt
 

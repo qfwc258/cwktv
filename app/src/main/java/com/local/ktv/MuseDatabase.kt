@@ -656,6 +656,14 @@ class MuseDatabase @JvmOverloads constructor(private val initialSourceFile: File
         return tagGroupPlaylistNames(groupName).size
     }
 
+    /** 轻量歌手分组字典，兼容委托聚合层；官方库只读 singer_areas/singer_types。 */
+    fun singerGroups(): List<String> {
+        compat?.let { return it.singerGroups() }
+        return (stringRows("SELECT name FROM singer_areas WHERE deleted_at IS NULL ORDER BY sort_no ASC") +
+            stringRows("SELECT name FROM singer_types WHERE deleted_at IS NULL ORDER BY sort_no ASC"))
+            .filter { it.isNotEmpty() }
+    }
+
     /**
      * 官方曲库真实「字段名」字典：歌手分组(singer_areas/singer_types)、榜单(playlists type=2)、
      * 标签组(tag_groups)、语种(song_langs)、戏曲剧种(tag_groups 戏曲组)、首页三张真实主题卡。

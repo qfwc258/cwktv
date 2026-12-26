@@ -309,6 +309,21 @@ object CatalogRegistry {
         }
     }
 
+    /** 诊断页用的本地库真实表结构 / 列识别 / 首屏命中自检。 */
+    fun diagSchema(): String = withRead {
+        val sb = StringBuilder()
+        for (src in sources) {
+            val local = src.engine as? LocalCatalogDb ?: continue
+            sb.append(local.diagSchema())
+            sb.append("\n  首屏自检：hotSongs=").append(runCatching { local.hotSongs(0, 3).size }.getOrDefault(-1))
+                .append(" singers=").append(runCatching { local.singers("", "", 0, 3).size }.getOrDefault(-1))
+                .append(" rankPlaylists=").append(runCatching { local.rankPlaylists().size }.getOrDefault(-1))
+                .append(" songCount=").append(runCatching { local.songCount() }.getOrDefault(-1))
+        }
+        if (sb.isEmpty()) sb.append("暂无已打开的本地曲库")
+        sb.toString()
+    }
+
     /**
      * 添加一个本地曲库并启用；重复添加同一路径时仅确保启用。
      * [replaceSameSource] 为 true 时停用同来源旧版（保留文件与记录，可随时重新启用）。
@@ -1013,6 +1028,13 @@ object CatalogRegistry {
             }
         }
         return out
+    }
+
+    /** 轻量歌手分组字典：按库 1:1 交错合并真实地区/性别字典，不触发 COUNT。 */
+    fun singerGroups(): List<String> = withRead {
+        interleaveStringLists(sources.map { src ->
+            runCatching { src.on({ it.singerGroups() }, { it.singerGroups() }) }.getOrDefault(emptyList())
+        })
     }
 
     /**

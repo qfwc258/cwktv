@@ -10392,12 +10392,15 @@ class MainActivity : AppCompatActivity() {
         listTitle!!.setText("歌星点歌")
         currentCategories.clear()
         currentCategories.add("全部")
-        currentCategories.add("大陆男")
-        currentCategories.add("大陆女")
-        currentCategories.add("港台男")
-        currentCategories.add("港台女")
-        currentCategories.add("中国组合")
-        currentCategories.add("外国组合")
+        // 歌手分类跟随当前启用曲库的真实字典（singer_region/singer_form 或官方 singer_areas/singer_types）
+        val groups = runCatching { library.muse.singerGroups() }.getOrDefault(emptyList())
+        if (groups.isNotEmpty()) {
+            for (g in groups) {
+                if (g.isNotEmpty() && g != "全部" && !currentCategories.contains(g)) currentCategories.add(g)
+            }
+        } else {
+            currentCategories.addAll(arrayOf("大陆男", "大陆女", "港台男", "港台女", "中国组合", "外国组合"))
+        }
         currentCategoryIndex = 0
         updateCategories()
         browsePage = 0
@@ -10448,14 +10451,23 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun singerFilter(category: String?): Pair<String, String> = when (category) {
-        "大陆男" -> "大陆" to "男"
-        "大陆女" -> "大陆" to "女"
-        "港台男" -> "港台" to "男"
-        "港台女" -> "港台" to "女"
-        "中国组合" -> "中国" to "组合"
-        "外国组合" -> "外国" to "组合"
-        else -> "" to ""
+    private fun singerFilter(category: String?): Pair<String, String> {
+        val c = category?.trim().orEmpty()
+        if (c.isEmpty() || c == "全部" || c == "全部歌手") return "" to ""
+        // 曲库真实字典动态分类：单地区 / 单性别按原样透传，兼容旧版组合标签
+        val regions = arrayOf("大陆", "内地", "港台", "中国", "外国", "国外", "日韩", "欧美", "海外")
+        val forms = arrayOf("男", "女", "组合", "乐队")
+        if (c in regions) return (if (c == "内地") "大陆" else c) to ""
+        if (c in forms) return "" to c
+        return when (c) {
+            "大陆男" -> "大陆" to "男"
+            "大陆女" -> "大陆" to "女"
+            "港台男" -> "港台" to "男"
+            "港台女" -> "港台" to "女"
+            "中国组合" -> "中国" to "组合"
+            "外国组合" -> "外国" to "组合"
+            else -> "" to ""
+        }
     }
 
     private fun loadSingerSongs(singerId: String?, singerName: String?) {

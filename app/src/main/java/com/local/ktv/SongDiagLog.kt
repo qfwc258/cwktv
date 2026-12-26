@@ -96,6 +96,10 @@ object SongDiagLog {
         append(esc(runCatching { CatalogRegistry.diagStatus() }.getOrDefault("曲库状态读取失败")))
         append("</pre>")
 
+        append("<h2>本地曲库表结构与首屏自检</h2><pre>")
+        append(esc(runCatching { CatalogRegistry.diagSchema() }.getOrDefault("表结构读取失败")))
+        append("</pre>")
+
         val list = recent(25)
         append("<h2>最近取址 / 下载失败（").append(list.size).append(" 条）</h2>")
         if (list.isEmpty()) {

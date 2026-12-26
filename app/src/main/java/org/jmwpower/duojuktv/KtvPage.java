@@ -2987,8 +2987,13 @@ final class KtvPage implements ModulePage {
         if (!top && Core.inQueue(s)) { toast("已在已点列表中：" + s.name); return; }
         if (!Core.canPlay(s)) {
             String num = (s.number == null || s.number.isEmpty()) ? "(空)" : s.number;
-            String msg = "点不了「" + s.name + "」：编号=" + num + " 非数字，内置解析无法匹配；请到设置页导出诊断日志，或换回数字编号的多聚曲库";
-            KtvLog.d("canPlay false: name=" + s.name + " number=" + num + " url=" + s.url);
+            boolean hasLocalFile = s.url != null && (s.url.endsWith(".ts") || s.url.endsWith(".ls")
+                || s.url.endsWith(".mkv") || s.url.endsWith(".mp4") || s.url.toLowerCase().contains(".ts"));
+            String msg = hasLocalFile
+                ? "找不到「" + s.name + "」的本地媒体文件（" + s.url + "），请确认歌曲文件已放在电视存储/U盘，或到设置页导出诊断日志"
+                : "点不了「" + s.name + "」：编号=" + num + " 非数字，内置解析无法匹配；请到设置页导出诊断日志";
+            KtvLog.d("canPlay false: name=" + s.name + " number=" + num + " url=" + s.url
+                + " path=" + s.path + " disk=" + s.diskId + " prefix=" + s.prefix);
             lastFailure = msg;
             setStatus(msg);
             toast(msg);

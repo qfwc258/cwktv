@@ -15,6 +15,7 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.datasource.TransferListener;
@@ -104,7 +105,11 @@ final class KtvPlayer {
             .build();
         HttpDataSource.Factory http = new OkHttpDataSource.Factory(okClient)
             .setUserAgent("okhttp/3.8.0");
-        DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(new RetryHttpDataSourceFactory(http));
+        // DefaultDataSource 同时支持 file:// / content:// 本地文件与 http(s) 网络流：
+        // 本地文件曲库走 FileDataSource，网络流走 OkHttp+重试。v0.3.5 曾只挂 HttpDataSource，
+        // 导致所有 file:// 本地歌曲被当作 http 打开而报 Malformed URL / 1004。
+        DefaultDataSource.Factory dsFactory = new DefaultDataSource.Factory(c, new RetryHttpDataSourceFactory(http));
+        DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(dsFactory);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
             .setBufferDurationsMs(15000, 45000, 1500, 4000)
             .build();

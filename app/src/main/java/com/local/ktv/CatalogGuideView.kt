@@ -149,6 +149,51 @@ class CatalogGuideView(
             setTextColor(Color.rgb(255, 150, 150))
         }
         card.addView(btnCancel, LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(8) })
+        // TV 遥控焦点链：弹窗是铺满 root 的浮层，背后主界面有大量可聚焦控件，
+        // 若只靠系统几何搜索，方向键极易跳出卡片跑到背后「按了没反应」。
+        // 这里给卡内按钮建立封闭的 2×2 网格 + 收起键 + 取消键显式 nextFocus*，
+        // 边界一律自环，把遥控焦点完整锁在弹窗内。
+        buildFocusChain()
+    }
+
+    private fun buildFocusChain() {
+        for (v in arrayOf(dismissButton, btnDuoju, btnMuse, btnPick, btnRescan, btnCancel)) {
+            if (v.id == View.NO_ID) v.id = View.generateViewId()
+        }
+        val self = { v: View -> v.id }
+        // 顶部「收起 ×」：只向下进入主按钮，其余方向自环
+        dismissButton.nextFocusDownId = btnDuoju.id
+        dismissButton.nextFocusUpId = self(dismissButton)
+        dismissButton.nextFocusLeftId = self(dismissButton)
+        dismissButton.nextFocusRightId = self(dismissButton)
+
+        // 第一行：下载多聚曲库(左) ↔ 官方曲库(右)
+        btnDuoju.nextFocusUpId = dismissButton.id
+        btnDuoju.nextFocusRightId = btnMuse.id
+        btnDuoju.nextFocusLeftId = self(btnDuoju)
+        btnDuoju.nextFocusDownId = btnPick.id
+
+        btnMuse.nextFocusUpId = dismissButton.id
+        btnMuse.nextFocusLeftId = btnDuoju.id
+        btnMuse.nextFocusRightId = self(btnMuse)
+        btnMuse.nextFocusDownId = btnRescan.id
+
+        // 第二行：选择曲库文件(左) ↔ 重新扫描曲库(右)
+        btnPick.nextFocusUpId = btnDuoju.id
+        btnPick.nextFocusRightId = btnRescan.id
+        btnPick.nextFocusLeftId = self(btnPick)
+        btnPick.nextFocusDownId = btnCancel.id
+
+        btnRescan.nextFocusUpId = btnMuse.id
+        btnRescan.nextFocusLeftId = btnPick.id
+        btnRescan.nextFocusRightId = self(btnRescan)
+        btnRescan.nextFocusDownId = btnCancel.id
+
+        // 下载中的「取消当前下载」：向上回到第二行，其余自环
+        btnCancel.nextFocusUpId = btnPick.id
+        btnCancel.nextFocusLeftId = self(btnCancel)
+        btnCancel.nextFocusRightId = self(btnCancel)
+        btnCancel.nextFocusDownId = self(btnCancel)
     }
 
     private fun guideButton(text: String, primary: Boolean, onClick: () -> Unit): Button =
@@ -176,10 +221,21 @@ class CatalogGuideView(
         val order = listOf(btnCancel, btnDuoju, btnMuse, btnPick, btnRescan, dismissButton)
         for (v in order) {
             if (v.visibility == View.VISIBLE && v.isEnabled && v.isFocusable) {
-                if (v.requestFocus() || v.requestFocusFromTouch()) return true
+                if (v.requestFocus() || v.requestFocusFromTouch()) {
+                    v.refreshDrawableState()
+                    v.jumpDrawablesToCurrentState()
+                    return true
+                }
             }
         }
         return false
+    }
+
+    /** 当前焦点是否落在本弹窗的某个可聚焦控件上。 */
+    fun hasCardFocus(): Boolean {
+        val f = findFocus() ?: return false
+        return f === btnCancel || f === btnDuoju || f === btnMuse ||
+            f === btnPick || f === btnRescan || f === dismissButton
     }
 
     /** 更新状态；进度为空表示隐藏进度条。 */
@@ -206,6 +262,11 @@ class CatalogGuideView(
         btnMuse.text = if (downloading) "下载中…" else if (compact) "官方曲库" else "官方曲库(备用)"
         btnDuoju.text = if (downloading) "下载中…" else if (compact) "多聚曲库" else "下载多聚曲库(主力)"
         btnCancel.visibility = if (downloading) View.VISIBLE else View.GONE
+        // 取消按钮隐藏时，第二行按钮的向下焦点改为自环，避免落到隐藏控件后由系统
+        // 几何搜索跳出卡片跑到背后主界面。
+        val downTarget = if (downloading) btnCancel.id else btnPick.id
+        btnPick.nextFocusDownId = downTarget
+        btnRescan.nextFocusDownId = if (downloading) btnCancel.id else btnRescan.id
         // 当前焦点所在的按钮被禁用/隐藏（例如开始下载、下载结束取消按钮收起）时，
         // 焦点会被系统清空 → 在卡内补一个可用目标，遥控器焦点不会悬空。
         val focusedNow = findFocus()

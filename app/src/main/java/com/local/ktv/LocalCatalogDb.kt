@@ -152,30 +152,26 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 if (c.moveToFirst()) c.getLong(0) else 0L
             }
             if (count <= 0) { db.close(); return false }
-            var ready = true
             synchronized(this) {
                 database?.close()
                 database = db
                 dbPath = file.absolutePath
                 songTable = table
-                // 列映射/字典加载失败时不允许留下「句柄打开但 cols 为空」的半初始化实例：
-                // 这类实例会导致 PRAGMA 能读出全部列、首页却判歌名歌手全缺失。
+                // 打开可用性只取决于「句柄打开 + 表识别 + 有数据」，与列映射/元数据加载解耦：
+                // validateDb 已证明库可读，绝不能因 loadColsLocked 等异常就关闭句柄把整个库
+                // 判成「不可用」（否则表现为「下载完多聚库仍提示不可用」）。
+                // 元数据加载失败先做最小列绑定兜底，剩余差异交给查询时 ensureColsUsable() 自愈。
                 runCatching {
                     loadColsLocked()
                     loadSingerMetaLocked()
                     resetCachesLocked()
                 }.onFailure { err ->
-                    Log.w(TAG, "loadColsLocked failed: ${file.absolutePath}", err)
-                    ready = false
-                    db.close()
-                    database = null
-                    dbPath = ""
-                    songTable = "song"
-                    cols.clear()
-                    useStatus = false
+                    Log.w(TAG, "loadColsLocked failed, fallback minimal cols: ${file.absolutePath}", err)
+                    bindMinimalColsLocked()
+                    runCatching { loadSingerMetaLocked() }
+                    runCatching { resetCachesLocked() }
                 }
             }
-            if (!ready) return false
             recordHistory(file, source)
             true
         }.onFailure { Log.w(TAG, "tryOpen failed: ${file.absolutePath}", it) }.getOrDefault(false)
@@ -314,6 +310,47 @@ class LocalCatalogDb(private val initialPath: String = "") {
     }
 
     /**
+     * 最小列绑定兜底：仅当 loadColsLocked() 异常时使用，不采样、不打分，
+     * 直接把 PRAGMA 真实列名写入规范键，保证首页 SQL 拼得出真实歌名/歌手列，
+     * 不因任何异常把「可读的库」退化成「歌名全缺失」。
+     */
+    private fun bindMinimalColsLocked() {
+        val db = database ?: return
+        cols.clear()
+        val raw = LinkedHashMap<String, String>()
+        runCatching {
+            db.rawQuery("PRAGMA table_info(\"${songTable.replace("\"", "")}\")", null).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(1).lowercase(Locale.ROOT)
+                    raw[key] = c.getString(1)
+                }
+            }
+        }
+        if (raw.isEmpty()) runCatching {
+            db.rawQuery("SELECT * FROM \"${songTable.replace("\"", "")}\" LIMIT 1", null).use { c ->
+                for (cn in c.columnNames) {
+                    if (cn.isNullOrEmpty() || cn.equals("rowid", true)) continue
+                    raw[cn.lowercase(Locale.ROOT)] = cn
+                }
+            }
+        }
+        cols.putAll(raw)
+        for (std in arrayOf(
+            "number", "id", "name", "singer_names", "temperature", "url",
+            "language_id", "type", "type_id", "acronym", "local_heat", "status",
+        )) raw[std]?.let { cols[std] = it }
+        if (!cols.containsKey("name")) {
+            arrayOf("title", "song_name", "songname", "song", "歌名").firstOrNull { raw.containsKey(it) }
+                ?.let { cols["name"] = raw[it]!! }
+        }
+        if (!cols.containsKey("singer_names")) {
+            arrayOf("singer", "singer_name", "singers", "artist", "歌手").firstOrNull { raw.containsKey(it) }
+                ?.let { cols["singer_names"] = raw[it]!! }
+        }
+        runCatching { detectStatusUsableLocked() }
+    }
+
+    /**
      * 探测多聚原生歌手表 singer(id, acronym, name, form_id, region_id) 及字典表
      * singer_form(1男/2女/3组合)、singer_region(1大陆/2港台/3国外)。
      * 多聚 song.singer_names 存的是「歌手名字符串」(可多名用分隔符并列),
@@ -423,11 +460,15 @@ class LocalCatalogDb(private val initialPath: String = "") {
 
     /** 列映射自愈：句柄已打开但 cols 为空（半初始化/异常残留）时，按真实 PRAGMA 列即时重建。 */
     @Volatile private var colsSelfHealed = false
+    @Volatile private var lastSelfHealMs = 0L
     private fun ensureColsUsable() {
         val db = database?.takeIf { it.isOpen } ?: return
         if (cols.containsKey("name") && cols.containsKey("singer_names")) return
         synchronized(this) {
             if (cols.containsKey("name") && cols.containsKey("singer_names")) return
+            val now = System.currentTimeMillis()
+            if (now - lastSelfHealMs < 1000L) return
+            lastSelfHealMs = now
             runCatching {
                 loadColsLocked()
                 loadSingerMetaLocked()

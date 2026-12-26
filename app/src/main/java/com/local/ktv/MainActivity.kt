@@ -769,7 +769,14 @@ class MainActivity : AppCompatActivity() {
             // 优先加载它，跳过官方 Muse 同步；点「重置曲库」后恢复官方曲库。
             if (CatalogRegistry.hasSavedCatalog()) {
                 library.muse.close()
-                val localOk = library.muse.open()
+                var localOk = library.muse.open()
+                if (!localOk) {
+                    // 下载刚落盘/重启瞬间可能出现瞬时打开失败，强制重建一次聚合引擎再判定，
+                    // 避免把「已下载但一时未打开」误报成「多聚本地库不可用」。
+                    Log.w(TAG, "首次打开本地库失败，尝试 CatalogRegistry.reload 重建")
+                    runCatching { CatalogRegistry.reload() }
+                    localOk = library.muse.open()
+                }
                 val localCount = if (localOk) library.muse.songCount() else 0
                 if (localOk) warmRemoteBrowseCache(localCount)
                 main.post {
@@ -988,13 +995,15 @@ class MainActivity : AppCompatActivity() {
             catalogGuideProgress,
             catalogGuideUiBusy || catalogGuideDownloading || duojuDbDownloading,
         )
-        if (!wasVisible) guide.post { requestCatalogGuideFocus() }
+        // 每次显示都检查焦点是否仍在卡内（焦点可能被背后主界面或布局刷新抢走），
+        // 不在卡内即主动补焦，确保弹窗始终可用遥控操作。
+        guide.post { requestCatalogGuideFocus() }
     }
 
     /** 把遥控焦点移入曲库引导卡；窗口尚未获得焦点时保留标记，等 onWindowFocusChanged 重试。 */
     private fun requestCatalogGuideFocus() {
-        if (!catalogGuideNeedsFocus) return
         val guide = catalogGuide ?: return
+        if (!catalogGuideNeedsFocus && guide.hasCardFocus()) return
         if (guide.visibility != View.VISIBLE || isFinishing || isDestroyed) return
         if (guide.focusDefault()) catalogGuideNeedsFocus = false
     }
@@ -4027,7 +4036,13 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             val ok = runCatching {
                 library.muse.close()
-                library.muse.open()
+                var opened = library.muse.open()
+                if (!opened) {
+                    Log.w(TAG, "reloadDuojuCatalog 首次打开失败，强制重建聚合引擎重试")
+                    runCatching { CatalogRegistry.reload() }
+                    opened = library.muse.open()
+                }
+                opened
             }.getOrDefault(false)
             val count = if (ok) runCatching { library.muse.songCount() }.getOrDefault(0) else 0
             if (ok) runCatching { warmRemoteBrowseCache(count) }
@@ -12371,6 +12386,18 @@ class MainActivity : AppCompatActivity() {
         if (event.getAction() != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         focusRestoreSerial++
         val code = event.getKeyCode()
+        // 曲库引导卡可见时，把遥控焦点锁在弹窗内：若焦点已跑到背后主界面或悬空，
+        // 方向键/确认键先主动拉回卡内首个按钮，杜绝「弹窗出现但遥控按了没反应」。
+        val guide = catalogGuide
+        if (guide != null && guide.visibility == View.VISIBLE && !guide.hasCardFocus()) {
+            val isNav = code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN ||
+                code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
+            if (isNav) {
+                guide.focusDefault()
+                return true
+            }
+        }
         if (isFullScreen) {
             val center = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER

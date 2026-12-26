@@ -152,15 +152,30 @@ class LocalCatalogDb(private val initialPath: String = "") {
                 if (c.moveToFirst()) c.getLong(0) else 0L
             }
             if (count <= 0) { db.close(); return false }
+            var ready = true
             synchronized(this) {
                 database?.close()
                 database = db
                 dbPath = file.absolutePath
                 songTable = table
-                loadColsLocked()
-                loadSingerMetaLocked()
-                resetCachesLocked()
+                // 列映射/字典加载失败时不允许留下「句柄打开但 cols 为空」的半初始化实例：
+                // 这类实例会导致 PRAGMA 能读出全部列、首页却判歌名歌手全缺失。
+                runCatching {
+                    loadColsLocked()
+                    loadSingerMetaLocked()
+                    resetCachesLocked()
+                }.onFailure { err ->
+                    Log.w(TAG, "loadColsLocked failed: ${file.absolutePath}", err)
+                    ready = false
+                    db.close()
+                    database = null
+                    dbPath = ""
+                    songTable = "song"
+                    cols.clear()
+                    useStatus = false
+                }
             }
+            if (!ready) return false
             recordHistory(file, source)
             true
         }.onFailure { Log.w(TAG, "tryOpen failed: ${file.absolutePath}", it) }.getOrDefault(false)
@@ -224,6 +239,17 @@ class LocalCatalogDb(private val initialPath: String = "") {
                     val key = c.getString(1).lowercase(Locale.ROOT)
                     raw[key] = c.getString(1)
                     types[key] = c.getString(2).orEmpty().uppercase(Locale.ROOT)
+                }
+            }
+        }
+        // 兜底：个别只读/异版本 SQLite 库 PRAGMA table_info 可能返回空，
+        // 改用 SELECT * LIMIT 1 的 Cursor.getColumnNames() 拿真实列名。
+        if (raw.isEmpty()) runCatching {
+            db.rawQuery("SELECT * FROM \"${songTable.replace("\"", "")}\" LIMIT 1", null).use { c ->
+                for (cn in c.columnNames) {
+                    if (cn.isNullOrEmpty() || cn.equals("rowid", true)) continue
+                    val key = cn.lowercase(Locale.ROOT)
+                    raw[key] = cn
                 }
             }
         }
@@ -395,7 +421,24 @@ class LocalCatalogDb(private val initialPath: String = "") {
         singerMetaLoaded = true
     }
 
+    /** 列映射自愈：句柄已打开但 cols 为空（半初始化/异常残留）时，按真实 PRAGMA 列即时重建。 */
+    @Volatile private var colsSelfHealed = false
+    private fun ensureColsUsable() {
+        val db = database?.takeIf { it.isOpen } ?: return
+        if (cols.containsKey("name") && cols.containsKey("singer_names")) return
+        synchronized(this) {
+            if (cols.containsKey("name") && cols.containsKey("singer_names")) return
+            runCatching {
+                loadColsLocked()
+                loadSingerMetaLocked()
+                colsSelfHealed = true
+                Log.w(TAG, "列映射自愈重建: $dbPath songTable=$songTable cols=$cols")
+            }.onFailure { Log.w(TAG, "ensureColsUsable failed", it) }
+        }
+    }
+
     private fun col(vararg names: String): String? {
+        if (cols.isEmpty()) ensureColsUsable()
         for (n in names) cols[n]?.let { return "\"$it\"" }
         return null
     }
@@ -417,8 +460,10 @@ class LocalCatalogDb(private val initialPath: String = "") {
     /** 诊断页输出：真实表名/全部原始列+类型、识别结果、实际首页查询 SQL 与报错、singer/字典表状态。 */
     fun diagSchema(): String = synchronized(this) {
         val db = database?.takeIf { it.isOpen } ?: return@synchronized "本地库未打开"
+        ensureColsUsable()
         buildString {
             append("版本：v").append(BuildConfig.VERSION_NAME)
+            if (colsSelfHealed) append("（列映射已自愈重建）")
             append("\n  文件：").append(dbPath).append("  歌曲表：").append(songTable)
             append("\n  规范列映射：编号=").append(col("number", "id", "song_id", "code") ?: "rowid")
                 .append(" 歌名=").append(col("name", "title", "song_name") ?: "缺失")

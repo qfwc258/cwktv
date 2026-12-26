@@ -3797,6 +3797,8 @@ final class KtvPage implements ModulePage {
                 if (mp != player || prepareToken != playToken) return;
                 prepared = false;
                 Core.playing = false;
+                KtvLog.d("page onError what=" + what + " extra=" + extra
+                    + " song=" + (Core.current == null ? "" : Core.current.name));
                 handlePlayerError("播放失败（" + what + "/" + extra + "）");
             }
         });
@@ -3813,6 +3815,7 @@ final class KtvPage implements ModulePage {
 
     private void configurePlayer(KtvPlayer mp) {
         mp.configure(ctx);
+        mp.setUrlRefresher(oldUrl -> Core.refreshPlayUrl(Core.current));
     }
 
     private void onPlayerPrepared(KtvPlayer mp) {

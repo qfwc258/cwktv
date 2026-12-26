@@ -1319,7 +1319,7 @@ final class Core {
         }
         return "";
     }
-    private static long builtinNumber(Song s) {
+    static long builtinNumber(Song s) {
         try {
             long n = Long.parseLong(s == null || s.number == null ? "" : s.number.trim());
             return n >= 0 ? n : -1;
@@ -1452,6 +1452,20 @@ final class Core {
         Matcher m = JSON_DATA.matcher(src);
         return m.find() ? junescape(m.group(1)) : "";
     }
+    /** auth_key 过期（HTTP 403）时强制重新解析播放地址。 */
+    static String refreshPlayUrl(Song s) throws Exception {
+        if (s == null) return "";
+        long num = builtinNumber(s);
+        if (num >= 0) {
+            synchronized (URL_CACHE) {
+                URL_CACHE.remove(num);
+                URL_CACHE_EXP.remove(num);
+            }
+            return builtinPlayUrl(num);
+        }
+        return resolveRemoteUrl(s);
+    }
+
     static String builtinPlayUrl(long num) throws Exception {
         long now = System.currentTimeMillis();
         synchronized (URL_CACHE) {

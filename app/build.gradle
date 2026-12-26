@@ -87,6 +87,7 @@ android {
 
 dependencies {
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.4.1'
     implementation files('libs/media3-decoder-ffmpeg.aar')
     implementation files("${rootProject.projectDir}/deps/core-3.5.3.jar")
     implementation files("${rootProject.projectDir}/deps/gson-2.13.2.jar")

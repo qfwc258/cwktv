@@ -13,14 +13,20 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
-import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 单轨播放器：Media3 ExoPlayer + FFmpeg 音频解码扩展。
@@ -35,6 +41,11 @@ final class KtvPlayer {
         void onCompletion();
         void onError(int what, int extra);
         default void onAudioSidecarError(String reason) {}
+    }
+
+    /** HTTP 403/404（鉴权过期）时由上层刷新播放地址。 */
+    interface UrlRefresher {
+        String refresh(String oldUrl) throws Exception;
     }
 
     static final int SIDECAR_NONE = 0;
@@ -54,6 +65,10 @@ final class KtvPlayer {
     private int videoH;
     private boolean preparedFired;
     private boolean playWhenReady;
+    private String currentSource = "";
+    private int ioRetry;
+    private UrlRefresher urlRefresher;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
     static KtvPlayer create() { return new KtvPlayer(); }
     static KtvPlayer create(boolean systemPlayer) { return new KtvPlayer(); }
@@ -76,12 +91,15 @@ final class KtvPlayer {
             // ON：MediaCodec 优先，系统解不了的音轨自动回退 FFmpeg 扩展（含 MP2/AC3/DTS）
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .forceEnableMediaCodecAsynchronousQueueing();
-        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
-            .setUserAgent("okhttp/3.8.0")
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(60000);
-        DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(http);
+        // OkHttp 网络栈：多路 DNS / 连接池 / 连接失败自动换路重试，比 Android HttpURLConnection 更稳
+        okhttp3.OkHttpClient okClient = new okhttp3.OkHttpClient.Builder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build();
+        HttpDataSource.Factory http = new OkHttpDataSource.Factory(okClient)
+            .setUserAgent("okhttp/3.8.0");
+        DefaultMediaSourceFactory msFactory = new DefaultMediaSourceFactory(new RetryHttpDataSourceFactory(http));
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
             .setBufferDurationsMs(15000, 45000, 1500, 4000)
             .build();
@@ -106,7 +124,35 @@ final class KtvPlayer {
                 }
             }
             @Override public void onPlayerError(PlaybackException error) {
-                if (listener != null) listener.onError(error.errorCode, 0);
+                int code = error.errorCode;
+                Throwable cause = error.getCause();
+                String causeDesc = cause == null ? "" : cause.getClass().getSimpleName() + ":" + cause.getMessage();
+                KtvLog.d("player error code=" + code + " msg=" + error.getMessage()
+                    + " cause=" + causeDesc + " host=" + hostOf(currentSource) + " retry=" + ioRetry);
+                boolean ioErr = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                    || code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                    || code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                    || code == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE;
+                if (ioErr && ioRetry < 3) {
+                    ioRetry++;
+                    final boolean needRefresh = code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                        && urlRefresher != null;
+                    if (needRefresh) {
+                        final String oldUrl = currentSource;
+                        new Thread(() -> {
+                            String fresh = null;
+                            try { fresh = urlRefresher.refresh(oldUrl); } catch (Throwable t) {
+                                KtvLog.d("refresh play url failed: " + t);
+                            }
+                            final String u = fresh;
+                            ui.post(() -> retryWithSource(u));
+                        }).start();
+                    } else {
+                        ui.post(() -> retryWithSource(null));
+                    }
+                    return;
+                }
+                if (listener != null) listener.onError(code, 0);
             }
             @Override public void onVideoSizeChanged(VideoSize size) {
                 videoW = size.width;
@@ -168,9 +214,41 @@ final class KtvPlayer {
 
     void setDataSource(String source) throws java.io.IOException {
         pendingSource = source == null ? "" : source;
+        currentSource = pendingSource;
+        ioRetry = 0;
         ExoPlayer e = exo();
         if (e == null) return;
         e.setMediaItem(new MediaItem.Builder().setUri(pendingSource).build());
+    }
+
+    void setUrlRefresher(UrlRefresher r) { urlRefresher = r; }
+
+    /** 网络抖动自动重试：复用同一播放器，不触发 KtvPage 的失败切歌。 */
+    private void retryWithSource(String freshUrl) {
+        ExoPlayer e = exo;
+        if (e == null) return;
+        if (freshUrl != null && !freshUrl.isEmpty()) {
+            currentSource = freshUrl;
+            pendingSource = freshUrl;
+        }
+        if (currentSource.isEmpty()) return;
+        KtvLog.d("retry playback #" + ioRetry + " host=" + hostOf(currentSource));
+        preparedFired = false;
+        try { e.stop(); } catch (Throwable ignored) {}
+        try { e.clearMediaItems(); } catch (Throwable ignored) {}
+        try {
+            e.setMediaItem(new MediaItem.Builder().setUri(currentSource).build());
+            e.prepare();
+            if (playWhenReady) e.setPlayWhenReady(true);
+        } catch (Throwable t) {
+            KtvLog.d("retry playback failed: " + t);
+            if (listener != null) listener.onError(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, 0);
+        }
+    }
+
+    private static String hostOf(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try { return new java.net.URL(url).getHost(); } catch (Throwable t) { return "local"; }
     }
 
     void prepareAsync() {
@@ -323,4 +401,74 @@ final class KtvPlayer {
 
     long audioCachedBytes() { return -1L; }
     long audioCachedDuration() { return -1L; }
+
+    /** 网络层重试数据源：CDN 连接抖动时自动重建连接重试，避免单次 IOException 直接判定播放失败。 */
+    private static final class RetryHttpDataSourceFactory implements DataSource.Factory {
+        private final HttpDataSource.Factory base;
+        RetryHttpDataSourceFactory(HttpDataSource.Factory base) { this.base = base; }
+        @Override public DataSource createDataSource() { return new RetryHttpDataSource(base); }
+    }
+
+    private static final class RetryHttpDataSource implements HttpDataSource {
+        private final HttpDataSource.Factory base;
+        private final Map<String, String> props = new java.util.HashMap<>();
+        private final List<TransferListener> listeners = new ArrayList<>();
+        private HttpDataSource delegate;
+
+        RetryHttpDataSource(HttpDataSource.Factory base) { this.base = base; }
+
+        @Override public long open(DataSpec dataSpec) throws HttpDataSourceException {
+            HttpDataSourceException last = null;
+            for (int i = 0; i < 3; i++) {
+                try {
+                    delegate = base.createDataSource();
+                    for (TransferListener l : listeners) delegate.addTransferListener(l);
+                    for (Map.Entry<String, String> e : props.entrySet()) delegate.setRequestProperty(e.getKey(), e.getValue());
+                    return delegate.open(dataSpec);
+                } catch (HttpDataSourceException e) {
+                    last = e;
+                    if (e instanceof HttpDataSource.InvalidResponseCodeException) throw e;
+                    KtvLog.d("http open fail #" + (i + 1)
+                        + " msg=" + e.getMessage() + " host=" + hostOf(dataSpec.uri.toString()));
+                    if (i < 2) sleepQuiet(250L * (i + 1));
+                }
+            }
+            throw last != null ? last : new HttpDataSourceException(
+                "network open failed", dataSpec, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED);
+        }
+
+        @Override public int read(byte[] buffer, int offset, int length) throws HttpDataSourceException {
+            return delegate.read(buffer, offset, length);
+        }
+
+        @Override public void close() throws HttpDataSourceException {
+            if (delegate != null) delegate.close();
+        }
+
+        @Override public android.net.Uri getUri() { return delegate == null ? null : delegate.getUri(); }
+        @Override public int getResponseCode() { return delegate == null ? 0 : delegate.getResponseCode(); }
+        @Override public Map<String, List<String>> getResponseHeaders() {
+            return delegate == null ? java.util.Collections.emptyMap() : delegate.getResponseHeaders();
+        }
+        @Override public void setRequestProperty(String name, String value) {
+            props.put(name, value);
+            if (delegate != null) delegate.setRequestProperty(name, value);
+        }
+        @Override public void clearRequestProperty(String name) {
+            props.remove(name);
+            if (delegate != null) delegate.clearRequestProperty(name);
+        }
+        @Override public void clearAllRequestProperties() {
+            props.clear();
+            if (delegate != null) delegate.clearAllRequestProperties();
+        }
+        @Override public void addTransferListener(TransferListener transferListener) {
+            listeners.add(transferListener);
+            if (delegate != null) delegate.addTransferListener(transferListener);
+        }
+
+        private static void sleepQuiet(long ms) {
+            try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+        }
+    }
 }

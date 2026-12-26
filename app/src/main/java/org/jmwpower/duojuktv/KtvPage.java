@@ -79,6 +79,7 @@ final class KtvPage implements ModulePage {
     private int homeQueuePage = 0;
     private TextView homeTipText;
     private String homeQueueSig = "";
+    private String queueRenderSig = "";
     private LinearLayout keyboardArea, kbGrid;
     private EditText searchInput;
     private boolean suppressSearchWatcher;
@@ -839,7 +840,7 @@ final class KtvPage implements ModulePage {
                 File[] fs = {new File(dir, "ktv-logo.png"), new File(dir, "assets/ktv-logo.png")};
                 for (File f : fs) {
                     if (!f.isFile()) continue;
-                    logoBitmap = BitmapFactory.decodeFile(f.getAbsolutePath());
+                    logoBitmap = decodeLogoFile(f);
                     if (logoBitmap != null) return logoBitmap;
                 }
             }
@@ -848,13 +849,35 @@ final class KtvPage implements ModulePage {
                 try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(archive)) {
                     java.util.zip.ZipEntry e = zf.getEntry("assets/ktv-logo.png");
                     if (e == null) e = zf.getEntry("ktv-logo.png");
-                    if (e != null) try (java.io.InputStream in = zf.getInputStream(e)) {
-                        logoBitmap = BitmapFactory.decodeStream(in);
+                    if (e != null) {
+                        // 按显示尺寸降采样，避免原图（可能上千像素）常驻占用数 MB 堆内存
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        try (java.io.InputStream in = zf.getInputStream(e)) { BitmapFactory.decodeStream(in, null, bounds); }
+                        int sample = 1;
+                        while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) sample *= 2;
+                        BitmapFactory.Options opt = new BitmapFactory.Options();
+                        opt.inSampleSize = sample;
+                        try (java.io.InputStream in = zf.getInputStream(e)) { logoBitmap = BitmapFactory.decodeStream(in, null, opt); }
                     }
                 }
             }
         } catch (Throwable ignored) {}
         return logoBitmap;
+    }
+
+    private static Bitmap decodeLogoFile(File f) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) sample *= 2;
+            BitmapFactory.Options opt = new BitmapFactory.Options();
+            opt.inSampleSize = sample;
+            return BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
+        } catch (Throwable e) { return null; }
     }
 
     private Bitmap singerPhoto() {
@@ -2276,8 +2299,28 @@ final class KtvPage implements ModulePage {
         if (f != null) f.requestFocus();
     }
 
+    private String queueSignature() {
+        StringBuilder sb = new StringBuilder();
+        Core.Song cur = Core.current;
+        if (cur != null) sb.append(cur.number).append('|').append(cur.name).append(';');
+        synchronized (Core.class) {
+            for (Core.Song s : Core.queue)
+                if (s != null) sb.append(s.number).append('|').append(s.name).append(Core.isFav(s) ? 'F' : '-').append(';');
+        }
+        return sb.toString();
+    }
+
     private void renderShellPage() {
         listSeq++;
+        // 已点页会在每次 Core.notifyChange 时被动重绘，队列内容未变时跳过整页 View 重建，
+        // 避免长队列下反复创建数百个 View/Drawable 造成内存抖动与 GC 卡顿。
+        if (view == 6) {
+            String sig = queueSignature();
+            if (sig.equals(queueRenderSig)) return;
+            queueRenderSig = sig;
+        } else {
+            queueRenderSig = "";
+        }
         if (listScroll != null && (view != scrollViewKey || page != scrollPageKey || !query.equals(scrollQueryKey))) {
             listScroll.scrollTo(0, 0);
         }

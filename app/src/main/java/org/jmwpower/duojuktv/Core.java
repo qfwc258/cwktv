@@ -80,6 +80,11 @@ final class Core {
     private static final Object VAL_LOCK = new Object();
     private static final Map<Long, String> URL_CACHE = new HashMap<>();
     private static final Map<Long, Long> URL_CACHE_EXP = new HashMap<>();
+    private static final int URL_CACHE_HARD_MAX = 128;
+    /** 收藏集合内存快照：避免列表每条都反序列化 SharedPreferences 的 StringSet。 */
+    private static volatile Set<String> favCache;
+    /** 扫码控制台并发连接上限，防止手机端高频轮询瞬间创建大量线程。 */
+    private static final Semaphore HTTP_SLOTS = new Semaphore(6);
     private static final Pattern JSON_DATA = Pattern.compile("\"data\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
     private static String valCache = "";
     private static long valExp;
@@ -1001,12 +1006,23 @@ final class Core {
         return singerPage(q, group, 1, 0).total;
     }
     static Set<String> favs() {
-        return new HashSet<>(prefs().getStringSet("favs", new HashSet<>()));
+        Set<String> c = favCache;
+        if (c == null) synchronized (Core.class) {
+            c = favCache;
+            if (c == null) favCache = c = new HashSet<>(prefs().getStringSet("favs", new HashSet<>()));
+        }
+        return new HashSet<>(c);
     }
-    static boolean isFav(Song s) { return favs().contains(s.number); }
+    static boolean isFav(Song s) {
+        if (s == null) return false;
+        Set<String> c = favCache;
+        if (c == null) { favs(); c = favCache; }
+        return c != null && c.contains(s.number);
+    }
     static void toggleFav(Song s) {
         Set<String> f = favs();
         if (!f.remove(s.number)) f.add(s.number);
+        favCache = f;
         prefs().edit().putStringSet("favs", f).apply();
         notifyChange();
     }
@@ -1079,7 +1095,7 @@ final class Core {
         prefs().edit().putString("history", a.toString()).apply();
     }
     static void clearHistory() { prefs().edit().remove("history").apply(); notifyChange(); }
-    static void clearFavs() { prefs().edit().remove("favs").apply(); notifyChange(); }
+    static void clearFavs() { favCache = new HashSet<>(); prefs().edit().remove("favs").apply(); notifyChange(); }
     static void clearFreq() {
         SharedPreferences.Editor e = prefs().edit();
         for (String k : prefs().getAll().keySet()) if (k.startsWith("freq_")) e.remove(k);
@@ -1148,6 +1164,9 @@ final class Core {
         if (s == null || s.name == null || s.name.trim().isEmpty()) return;
         bumpFreq(s);
         if (top) queue.add(0, s); else queue.add(s);
+        // 点歌队列无上限会让 persistPlaybackState 全量序列化、prefetchQueue/界面遍历越来越重；
+        // 常规 KTV 场景不会同时排 200 首，超出时丢弃队尾，保护内存与主线程 IO。
+        while (queue.size() > 200) queue.remove(queue.size() - 1);
         persistPlaybackState();
         notifyChange();
         prefetchQueue();
@@ -1491,13 +1510,22 @@ final class Core {
                     synchronized (URL_CACHE) {
                         URL_CACHE.put(num, data);
                         URL_CACHE_EXP.put(num, System.currentTimeMillis() + 600000L);
-                        // 清理已过期条目，避免长时间点歌缓存无限膨胀
+                        // 清理已过期条目；若 10 分钟内高频点歌仍超硬上限，按最旧淘汰至 64，避免缓存无限膨胀
                         if (URL_CACHE.size() > 64) {
                             long t = System.currentTimeMillis();
                             java.util.Iterator<Map.Entry<Long, Long>> it = URL_CACHE_EXP.entrySet().iterator();
                             while (it.hasNext()) {
                                 Map.Entry<Long, Long> en = it.next();
                                 if (t >= en.getValue()) { it.remove(); URL_CACHE.remove(en.getKey()); }
+                            }
+                            if (URL_CACHE.size() > URL_CACHE_HARD_MAX) {
+                                List<Map.Entry<Long, Long>> ordered = new ArrayList<>(URL_CACHE_EXP.entrySet());
+                                ordered.sort((a, b) -> Long.compare(a.getValue(), b.getValue()));
+                                int drop = ordered.size() - 64;
+                                for (int i = 0; i < drop; i++) {
+                                    Long k = ordered.get(i).getKey();
+                                    URL_CACHE_EXP.remove(k); URL_CACHE.remove(k);
+                                }
                             }
                         }
                     }
@@ -1776,7 +1804,34 @@ final class Core {
         }
         return keys;
     }
+    /** 限制歌手头像磁盘缓存（张数与总字节）并清理超时残留的 .part 分片，启动时后台执行。 */
+    private static void trimDiskCaches() {
+        try {
+            pruneDir(new File(ctx().getCacheDir(), "singer_avatars"), 120, 20L * 1024 * 1024);
+            File[] fs = prefetchDir().listFiles();
+            long now = System.currentTimeMillis();
+            if (fs != null) for (File f : fs)
+                if (f.isFile() && f.getName().endsWith(".part") && now - f.lastModified() > 900000L) f.delete();
+        } catch (Throwable ignored) {}
+    }
+    private static void pruneDir(File dir, int maxFiles, long maxBytes) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] fs = dir.listFiles();
+        if (fs == null) return;
+        List<File> files = new ArrayList<>();
+        long total = 0;
+        for (File f : fs) if (f.isFile()) { files.add(f); total += f.length(); }
+        if (files.size() <= maxFiles && total <= maxBytes) return;
+        files.sort((a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        while (files.size() > maxFiles || total > maxBytes) {
+            if (files.isEmpty()) break;
+            File old = files.remove(0);
+            total -= old.length();
+            old.delete();
+        }
+    }
     static int enforceStorageReserve() {
+        trimDiskCaches();
         if (!prefs().getBoolean("autoDeleteCache", true)) return 0;
         int deleted = 0;
         try {
@@ -1880,7 +1935,13 @@ final class Core {
                 synchronized (Core.class) { server = ss; serverStarting = false; }
                 while (!ss.isClosed()) {
                     Socket s = ss.accept();
-                    new Thread(() -> handle(s)).start();
+                    new Thread(() -> {
+                        boolean slot;
+                        try { slot = HTTP_SLOTS.tryAcquire(2000, TimeUnit.MILLISECONDS); }
+                        catch (InterruptedException e) { slot = false; }
+                        if (!slot) { try { s.close(); } catch (Exception ignored) {} return; }
+                        try { handle(s); } finally { HTTP_SLOTS.release(); }
+                    }).start();
                 }
             } catch (Exception e) {
                 synchronized (Core.class) { serverStarting = false; }

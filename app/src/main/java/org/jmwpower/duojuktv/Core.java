@@ -1018,9 +1018,30 @@ final class Core {
         for (String n : favs()) out.addAll(query(cNum + "=?", new String[]{n}, "", 1, 0));
         return out;
     }
+    private static int freqBumpSeq;
     static void bumpFreq(Song s) {
         SharedPreferences p = prefs();
-        p.edit().putInt("freq_" + s.number, p.getInt("freq_" + s.number, 0) + 1).apply();
+        String key = "freq_" + s.number;
+        p.edit().putInt(key, p.getInt(key, 0) + 1).apply();
+        // 常唱计数键随点歌单调增长，会让 SharedPreferences 与 frequent() 的 getAll() 越来越慢；
+        // 每 32 首抽查一次，超过上限就淘汰计数最低的一半，常规点歌零额外开销。
+        if ((++freqBumpSeq & 31) == 0) trimFreqKeys();
+    }
+    private static void trimFreqKeys() {
+        try {
+            SharedPreferences p = prefs();
+            SharedPreferences.Editor ed = null;
+            List<Map.Entry<String, Integer>> e = new ArrayList<>();
+            for (Map.Entry<String, ?> en : p.getAll().entrySet())
+                if (en.getKey().startsWith("freq_") && en.getValue() instanceof Integer)
+                    e.add(new AbstractMap.SimpleEntry<>(en.getKey(), (Integer) en.getValue()));
+            if (e.size() <= 300) return;
+            e.sort((a, b) -> a.getValue() - b.getValue());
+            ed = p.edit();
+            int drop = e.size() / 2;
+            for (int i = 0; i < drop; i++) ed.remove(e.get(i).getKey());
+            ed.apply();
+        } catch (Throwable ignored) {}
     }
     static List<Song> frequent() {
         if (!hasDb()) return new ArrayList<>();
@@ -1470,6 +1491,15 @@ final class Core {
                     synchronized (URL_CACHE) {
                         URL_CACHE.put(num, data);
                         URL_CACHE_EXP.put(num, System.currentTimeMillis() + 600000L);
+                        // 清理已过期条目，避免长时间点歌缓存无限膨胀
+                        if (URL_CACHE.size() > 64) {
+                            long t = System.currentTimeMillis();
+                            java.util.Iterator<Map.Entry<Long, Long>> it = URL_CACHE_EXP.entrySet().iterator();
+                            while (it.hasNext()) {
+                                Map.Entry<Long, Long> en = it.next();
+                                if (t >= en.getValue()) { it.remove(); URL_CACHE.remove(en.getKey()); }
+                            }
+                        }
                     }
                     return data;
                 }

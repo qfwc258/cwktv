@@ -104,7 +104,13 @@ final class KtvPage implements ModulePage {
     private boolean singerGemLoaded;
     private final List<MovingGradient> movingGradients = new ArrayList<>();
     private ValueAnimator cardGradientAnim;
-    private static final Map<String, Bitmap> avatarCache = new HashMap<>();
+    /** 歌手头像 LRU 缓存，限 64 张避免长时间浏览累积 Bitmap 撑大堆内存导致 GC 卡顿。 */
+    private static final int AVATAR_CACHE_MAX = 64;
+    private static final Map<String, Bitmap> avatarCache = new java.util.LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+            return size() > AVATAR_CACHE_MAX;
+        }
+    };
     private static final ExecutorService avatarPool = Executors.newFixedThreadPool(3);
     private KtvIcons.IconView fsVocalIcon, fsPauseIcon, fsMuteIcon;
     private FrameLayout fsLayer, fsChromeLayer;
